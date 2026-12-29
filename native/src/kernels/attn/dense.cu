@@ -509,7 +509,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       const int n_after = p.tiles - 1 - t_last;
       const int n_interior = n_before + n_after;
       const bool bdy_left = (p.tara.source_begin % tile) != 0;
-      const bool bdy_right = (p.tara.source_end % tile) != 0 && (t_last != t_first);
+      const bool bdy_right = (p.tara.source_end % tile) != 0 && (t_last != t_first || !bdy_left);
       const int n_other = n_interior + (bdy_left ? 1 : 0) + (bdy_right ? 1 : 0);
       auto other_tile = [&](int idx) -> int {
         if (idx < n_before) return idx;
@@ -762,7 +762,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       const int n_after = p.tiles - 1 - t_last;
       const int n_interior = n_before + n_after;
       const bool bdy_left = (p.tara.source_begin % tile) != 0;
-      const bool bdy_right = (p.tara.source_end % tile) != 0 && (t_last != t_first);
+      const bool bdy_right = (p.tara.source_end % tile) != 0 && (t_last != t_first || !bdy_left);
       const int n_other = n_interior + (bdy_left ? 1 : 0) + (bdy_right ? 1 : 0);
       auto other_tile = [&](int idx) -> int {
         if (idx < n_before) return idx;

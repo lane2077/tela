@@ -562,7 +562,8 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
     const int qr1 = qr0 + 8;
     const int oq0 = (qr0 < pm.video_tokens) ? pm.query_permutation[std::size_t(h) * pm.video_tokens + qr0] : -1;
     const int oq1 = (qr1 < pm.video_tokens) ? pm.query_permutation[std::size_t(h) * pm.video_tokens + qr1] : -1;
-    const float qt[2] = {oq0 >= 0 ? pm.tara.row_times[oq0] : -1.f, oq1 >= 0 ? pm.tara.row_times[oq1] : -1.f};
+    const float qt[2] = {(oq0 >= 0 && oq0 < pm.rows) ? pm.tara.row_times[oq0] : -1.f,
+                         (oq1 >= 0 && oq1 < pm.rows) ? pm.tara.row_times[oq1] : -1.f};
     const bool is_tgt[2] = {qt[0] >= 0.f, qt[1] >= 0.f};
     const int t_first = pm.tara.source_begin / tile;
     const int t_last = (pm.tara.source_end - 1) / tile;
@@ -654,7 +655,7 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
     const int n_after = pm.tiles - 1 - t_last;
     const int n_interior = n_before + n_after;
     const bool bdy_left = (pm.tara.source_begin % tile) != 0;
-    const bool bdy_right = (pm.tara.source_end % tile) != 0 && (t_last != t_first);
+    const bool bdy_right = (pm.tara.source_end % tile) != 0 && (t_last != t_first || !bdy_left);
     const int n_other = n_interior + (bdy_left ? 1 : 0) + (bdy_right ? 1 : 0);
     auto other_tile = [&](int idx) -> int {
       if (idx < n_before) return idx;
@@ -859,7 +860,8 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
       const int qr1 = qr0 + 8;
       const int oq0 = (qr0 < pm.video_tokens) ? pm.query_permutation[std::size_t(h) * pm.video_tokens + qr0] : -1;
       const int oq1 = (qr1 < pm.video_tokens) ? pm.query_permutation[std::size_t(h) * pm.video_tokens + qr1] : -1;
-      const float qt[2] = {oq0 >= 0 ? pm.tara.row_times[oq0] : -1.f, oq1 >= 0 ? pm.tara.row_times[oq1] : -1.f};
+      const float qt[2] = {(oq0 >= 0 && oq0 < pm.rows) ? pm.tara.row_times[oq0] : -1.f,
+                           (oq1 >= 0 && oq1 < pm.rows) ? pm.tara.row_times[oq1] : -1.f};
       const bool is_tgt[2] = {qt[0] >= 0.f, qt[1] >= 0.f};
       float m0[2] = {k_neg, k_neg}, l0[2] = {0.f, 0.f};
       if (t_first <= t_last) {
