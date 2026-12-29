@@ -67,7 +67,7 @@ void dense_consume_chunk(const DenseCtx& ctx, const QkvChunkView& qkv, int chunk
 void dense_consume_reuse_tail(const DenseCtx& ctx, const __nv_bfloat16* reuse_kv, cudaStream_t stream);
 
 void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, cudaStream_t stream,
-                          int out_heads = 0);
+                          int out_heads = 0, const TemporalBias& tara = {});
 
 enum class SparkMode : std::uint8_t {
   odd_direct,

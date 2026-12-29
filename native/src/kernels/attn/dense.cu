@@ -27,10 +27,14 @@ using detail::apply_max_rescale;
 using detail::k_bytes;
 using detail::load_q_stage;
 using detail::min_ctas;
+using detail::process_fp8_tile_tara_non_src;
+using detail::process_fp8_tile_tara_src;
 using detail::PvFp8;
 using detail::reduce_top;
 using detail::scale_log2;
 using detail::Smem;
+using detail::tara_finish_phase1;
+using detail::tara_penalty_log2;
 using Params = detail::DenseParams;
 
 using namespace tela::attn::ptx;
@@ -291,6 +295,109 @@ __device__ __forceinline__ void scores_track_max(uint32_t kt, const float2* ks, 
   if (__any_sync(0xffffffffu, up[0] || up[1])) apply_max_rescale(top, up, m, l, o);
 }
 
+__device__ __forceinline__ void process_f16_tile_tara(uint32_t kt, const float2* ks, const uint32_t (&qa)[4][4],
+                                                      const float (&qs)[2], int lane, int ktile, bool src_phase,
+                                                      const bool (&is_tgt)[2], const float (&qt)[2],
+                                                      const TemporalBias& tb, float pv_eps, float (&m0)[2],
+                                                      float (&l0)[2], float (&m)[2], float (&l)[2], float (&o)[16][4]) {
+  float t[8][4], dummy_top[2];
+  scores_and_scale<false>(kt, ks, qa, lane, t, dummy_top);
+  float s_orig[8][4], s_use[8][4];
+  float top0[2] = {-3e38f, -3e38f};
+  float topu[2] = {-3e38f, -3e38f};
+  const int c2 = 2 * (lane & 3);
+  const int k_base = ktile * tile;
+  const bool live0 = qs[0] > 0.f;
+  const bool live1 = qs[1] > 0.f;
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) {
+    const int k0 = k_base + nt * 8 + c2;
+    const int k1 = k0 + 1;
+    const bool in0 = (k0 >= tb.source_begin && k0 < tb.source_end);
+    const bool in1 = (k1 >= tb.source_begin && k1 < tb.source_end);
+    const bool keep0 = src_phase ? in0 : !in0;
+    const bool keep1 = src_phase ? in1 : !in1;
+    const float o00 = (keep0 && live0 && t[nt][0] > -1e20f) ? (t[nt][0] * qs[0]) : -1e30f;
+    const float o01 = (keep1 && live0 && t[nt][1] > -1e20f) ? (t[nt][1] * qs[0]) : -1e30f;
+    const float o10 = (keep0 && live1 && t[nt][2] > -1e20f) ? (t[nt][2] * qs[1]) : -1e30f;
+    const float o11 = (keep1 && live1 && t[nt][3] > -1e20f) ? (t[nt][3] * qs[1]) : -1e30f;
+    s_orig[nt][0] = o00;
+    s_orig[nt][1] = o01;
+    s_orig[nt][2] = o10;
+    s_orig[nt][3] = o11;
+    if (src_phase) {
+      top0[0] = fmaxf(top0[0], fmaxf(o00, o01));
+      top0[1] = fmaxf(top0[1], fmaxf(o10, o11));
+      const float kt0 = in0 ? tb.row_times[k0] : 0.f;
+      const float kt1 = in1 ? tb.row_times[k1] : 0.f;
+      const float p00 = (in0 && is_tgt[0]) ? tara_penalty_log2(qt[0], kt0, tb) : 0.f;
+      const float p01 = (in1 && is_tgt[0]) ? tara_penalty_log2(qt[0], kt1, tb) : 0.f;
+      const float p10 = (in0 && is_tgt[1]) ? tara_penalty_log2(qt[1], kt0, tb) : 0.f;
+      const float p11 = (in1 && is_tgt[1]) ? tara_penalty_log2(qt[1], kt1, tb) : 0.f;
+      s_use[nt][0] = (o00 > -1e20f) ? (o00 - p00) : -1e30f;
+      s_use[nt][1] = (o01 > -1e20f) ? (o01 - p01) : -1e30f;
+      s_use[nt][2] = (o10 > -1e20f) ? (o10 - p10) : -1e30f;
+      s_use[nt][3] = (o11 > -1e20f) ? (o11 - p11) : -1e30f;
+    } else {
+      s_use[nt][0] = o00;
+      s_use[nt][1] = o01;
+      s_use[nt][2] = o10;
+      s_use[nt][3] = o11;
+    }
+    topu[0] = fmaxf(topu[0], fmaxf(s_use[nt][0], s_use[nt][1]));
+    topu[1] = fmaxf(topu[1], fmaxf(s_use[nt][2], s_use[nt][3]));
+  }
+  if (src_phase && tb.redistribute) {
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      top0[r] = fmaxf(top0[r], __shfl_xor_sync(0xffffffffu, top0[r], 1));
+      top0[r] = fmaxf(top0[r], __shfl_xor_sync(0xffffffffu, top0[r], 2));
+      if (top0[r] > -1e20f) {
+        if (top0[r] > m0[r]) {
+          l0[r] *= ex2(m0[r] - top0[r]);
+          m0[r] = top0[r];
+        }
+        const float neg_m0 = -m0[r];
+        float acc_l0 = 0.f;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          if (s_orig[nt][2 * r] > -1e20f) acc_l0 += ex2(s_orig[nt][2 * r] + neg_m0);
+          if (s_orig[nt][2 * r + 1] > -1e20f) acc_l0 += ex2(s_orig[nt][2 * r + 1] + neg_m0);
+        }
+        l0[r] += acc_l0;
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < 2; ++r) {
+    topu[r] = fmaxf(topu[r], __shfl_xor_sync(0xffffffffu, topu[r], 1));
+    topu[r] = fmaxf(topu[r], __shfl_xor_sync(0xffffffffu, topu[r], 2));
+  }
+  const bool up[2] = {topu[0] > -1e20f && topu[0] > m[0], topu[1] > -1e20f && topu[1] > m[1]};
+  if (__any_sync(0xffffffffu, up[0] || up[1])) apply_max_rescale(topu, up, m, l, o);
+  const float ref0 = m[0] > -1e20f ? -m[0] : -1e30f;
+  const float ref1 = m[1] > -1e20f ? -m[1] : -1e30f;
+  uint32_t a[4][4];
+  float sum[2] = {0.f, 0.f};
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) {
+    const float v0 = ex2(s_use[nt][0] + ref0);
+    const float v1 = ex2(s_use[nt][1] + ref0);
+    const float v2 = ex2(s_use[nt][2] + ref1);
+    const float v3 = ex2(s_use[nt][3] + ref1);
+    sum[0] += v0 + v1;
+    sum[1] += v2 + v3;
+    const int kk = nt >> 1, off = (nt & 1) << 1;
+    a[kk][off] = pack_f16(v0, v1);
+    a[kk][off + 1] = pack_f16(v2, v3);
+  }
+  if (__any_sync(0xffffffffu, (live0 && sum[0] > pv_eps) || (live1 && sum[1] > pv_eps))) {
+    l[0] += sum[0];
+    l[1] += sum[1];
+    PvF16::accumulate_packed(a, kt + k_bytes, lane, o);
+  }
+}
+
 template <class Pv, int warps, int stages>
 __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) attend_dense(const Params p) {
   using S = Smem<Pv, stages>;
@@ -344,15 +451,117 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       ksrc += step_dir * k_bytes, vsrc += step_dir * Pv::v_bytes, ksg += step_dir * tile;
       if constexpr (Pv::has_tile_v) vpg += step_dir * head_dim;
     };
+    const bool tara_f16 = std::is_same_v<Pv, PvF16> && p.tara.row_times != nullptr &&
+                          (int(blockIdx.x) * block_rows + block_rows > p.tara.target_begin) &&
+                          (int(blockIdx.x) * block_rows < p.tara.target_end);
+    auto issue_at = [&](int slot, int ktile) {
+      constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
+      const uint32_t st = base + slot * S::stage;
+      const char* ks_p = kg + std::size_t(ktile) * k_bytes + 16 * tid;
+      const char* vs_p = vg + std::size_t(ktile) * Pv::v_bytes + 16 * tid;
+      const float2* ksc_p = p.ops.k_scale + (std::size_t(h) * p.tiles + ktile) * tile;
+#pragma unroll
+      for (int n = 0; n < (kc + threads - 1) / threads; ++n)
+        if (kc % threads == 0 || tid + n * threads < kc)
+          cp_async16(st + kdst + 16 * threads * n, ks_p + 16 * threads * n);
+#pragma unroll
+      for (int n = 0; n < (vc + threads - 1) / threads; ++n)
+        if (vc % threads == 0 || tid + n * threads < vc)
+          cp_async16(st + vdst + 16 * threads * n, vs_p + 16 * threads * n);
+      if (tid < tile * 8 / 16) cp_async16(base + S::scales + slot * S::per_stage + 16 * tid, ksc_p + 2 * tid);
+    };
+
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    float o[16][4];
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
+
+    if (tara_f16) {
+      const int qr0 = row0 + gid, qr1 = qr0 + 8;
+      const bool is_tgt[2] = {qr0 >= p.tara.target_begin && qr0 < p.tara.target_end,
+                              qr1 >= p.tara.target_begin && qr1 < p.tara.target_end};
+      const float qt[2] = {is_tgt[0] ? p.tara.row_times[qr0] : 0.f, is_tgt[1] ? p.tara.row_times[qr1] : 0.f};
+      const int t_first = p.tara.source_begin / tile;
+      const int t_last = (p.tara.source_end - 1) / tile;
+      const int n_src = t_last - t_first + 1;
+      float m0[2] = {-INFINITY, -INFINITY}, l0[2] = {0.f, 0.f};
+      for (int j = 0; j < stages - 1; ++j) {
+        if (j < n_src) issue_at(j, t_first + j);
+        cp_commit();
+      }
+      int slot = 0, next = stages - 1;
+      for (int j = 0; j < n_src; ++j) {
+        cp_wait<stages - 2>();
+        __syncthreads();
+        if (j + stages - 1 < n_src) issue_at(next, t_first + j + stages - 1);
+        cp_commit();
+        next = next + 1 == stages ? 0 : next + 1;
+        const uint32_t kt = base + slot * S::stage;
+        const float2* ks = reinterpret_cast<const float2*>(smem + S::scales + slot * S::per_stage);
+        slot = slot + 1 == stages ? 0 : slot + 1;
+        process_f16_tile_tara(kt, ks, qa, qs, lane, t_first + j, true, is_tgt, qt, p.tara, p.pv_eps, m0, l0, m, l, o);
+      }
+      cp_wait<0>();
+      __syncthreads();
+      tara_finish_phase1(p.tara, is_tgt, qs, 0.f, m0, l0, m, l, o);
+
+      const int n_before = t_first;
+      const int n_after = p.tiles - 1 - t_last;
+      const int n_interior = n_before + n_after;
+      const bool bdy_left = (p.tara.source_begin % tile) != 0;
+      const bool bdy_right = (p.tara.source_end % tile) != 0 && (t_last != t_first);
+      const int n_other = n_interior + (bdy_left ? 1 : 0) + (bdy_right ? 1 : 0);
+      auto other_tile = [&](int idx) -> int {
+        if (idx < n_before) return idx;
+        if (idx < n_interior) return t_last + 1 + (idx - n_before);
+        if (bdy_left && idx == n_interior) return t_first;
+        return t_last;
+      };
+      for (int j = 0; j < stages - 1; ++j) {
+        if (j < n_other) issue_at(j, other_tile(j));
+        cp_commit();
+      }
+      slot = 0;
+      next = stages - 1;
+      for (int j = 0; j < n_other; ++j) {
+        cp_wait<stages - 2>();
+        __syncthreads();
+        if (j + stages - 1 < n_other) issue_at(next, other_tile(j + stages - 1));
+        cp_commit();
+        next = next + 1 == stages ? 0 : next + 1;
+        const uint32_t kt = base + slot * S::stage;
+        const float2* ks = reinterpret_cast<const float2*>(smem + S::scales + slot * S::per_stage);
+        slot = slot + 1 == stages ? 0 : slot + 1;
+        if (j < n_interior) {
+          uint32_t a[4][4];
+          float sum[2];
+          scores_ex2_pack_f16(kt, ks, qa, qs, m, lane, a, sum);
+          if (__any_sync(0xffffffffu, !(sum[0] <= PvF16::limit && sum[1] <= PvF16::limit))) {
+            scores_track_max(kt, ks, qa, qs, m, l, o, lane);
+            scores_ex2_pack_f16(kt, ks, qa, qs, m, lane, a, sum);
+          }
+          if (__any_sync(0xffffffffu, ((live_q & 1u) && sum[0] > p.pv_eps) || ((live_q & 2u) && sum[1] > p.pv_eps))) {
+            l[0] += sum[0];
+            l[1] += sum[1];
+            PvF16::accumulate_packed(a, kt + k_bytes, lane, o);
+          }
+        } else {
+          process_f16_tile_tara(kt, ks, qa, qs, lane, other_tile(j), false, is_tgt, qt, p.tara, p.pv_eps, m0, l0, m, l,
+                                o);
+        }
+      }
+      cp_wait<0>();
+      tela::kernels::pdl_launch_dependents();
+      store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+                                       [&](int d) { return Pv::v_scale2(p.ops, h, d); });
+      return;
+    }
+
 #pragma unroll
     for (int j = 0; j < stages - 1; ++j) {
       if (j < p.tiles) issue(j);
       cp_commit();
     }
-    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
-    float o[16][4];
-#pragma unroll
-    for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
     float c[2] = {-INFINITY, -INFINITY};
     int slot = 0, next = stages - 1;
     for (int j = 0; j < p.tiles; ++j) {
@@ -439,10 +648,9 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     qs[0] = fmaxf(qs[0], 0.f);
     qs[1] = fmaxf(qs[1], 0.f);
 
-    int tile_off = h_init * p.tiles + (p.reverse_kv ? (p.tiles - 1) : 0);
-    auto issue = [&](int slot) {
+    auto issue_toff = [&](int slot, int toff_arg) {
       constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
-      const std::size_t toff = std::size_t(tile_off);
+      const std::size_t toff = std::size_t(toff_arg);
       const char* ksrc = reinterpret_cast<const char*>(p.ops.k) + toff * k_bytes + 16 * tid;
       const char* vsrc = static_cast<const char*>(p.ops.v) + toff * Pv::v_bytes + 16 * tid;
       const float2* ksg = p.ops.k_scale + toff * tile;
@@ -462,18 +670,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       if (tid < tile * 8 / 16)
         tela::l2::cp_async16_hint<tela::l2::Evict::last, 128>(base + S::scales + slot * S::per_stage + 16 * tid,
                                                               ksg + 2 * tid, pol_kv);
-      tile_off += p.reverse_kv ? -1 : 1;
     };
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-#pragma unroll 1
-#else
-#pragma unroll
-#endif
-    for (int j = 0; j < stages - 1; ++j) {
-      if (j < p.tiles) issue(j);
-      cp_commit();
-    }
 
     float l[2] = {0.f, 0.f};
     float o[16][4];
@@ -484,21 +681,120 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) o16[nt][0] = o16[nt][1] = 0u;
     int acc_n = 0;
-    int slot = 0, next = stages - 1;
-    for (int j = 0; j < p.tiles; ++j) {
-      const int cur_slot = (stages == 2) ? (j & 1) : slot;
-      const int nxt_slot = (stages == 2) ? (cur_slot ^ 1) : next;
-      cp_wait<stages - 2>();
-      __syncthreads();
-      if (j + stages - 1 < p.tiles) issue(nxt_slot);
-      cp_commit();
-      if constexpr (stages != 2) {
-        slot = slot + 1 == stages ? 0 : slot + 1;
-        next = next + 1 == stages ? 0 : next + 1;
+
+    const bool tara_cta = p.tara.row_times != nullptr &&
+                          (meta[2] + block_rows > p.tara.target_begin) && (meta[2] < p.tara.target_end);
+    if (!tara_cta) {
+      int tile_off = h_init * p.tiles + (p.reverse_kv ? (p.tiles - 1) : 0);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#pragma unroll 1
+#else
+#pragma unroll
+#endif
+      for (int j = 0; j < stages - 1; ++j) {
+        if (j < p.tiles) {
+          issue_toff(j, tile_off);
+          tile_off += p.reverse_kv ? -1 : 1;
+        }
+        cp_commit();
       }
-      const uint32_t kt = base + cur_slot * S::stage;
-      const uint32_t ks_s = base + S::scales + cur_slot * S::per_stage;
-      detail::process_fp8_tile(kt, ks_s, qa, qs, p.pv_tau, lane, m, l, o, o16, acc_n);
+      int slot = 0, next = stages - 1;
+      for (int j = 0; j < p.tiles; ++j) {
+        const int cur_slot = (stages == 2) ? (j & 1) : slot;
+        const int nxt_slot = (stages == 2) ? (cur_slot ^ 1) : next;
+        cp_wait<stages - 2>();
+        __syncthreads();
+        if (j + stages - 1 < p.tiles) {
+          issue_toff(nxt_slot, tile_off);
+          tile_off += p.reverse_kv ? -1 : 1;
+        }
+        cp_commit();
+        if constexpr (stages != 2) {
+          slot = slot + 1 == stages ? 0 : slot + 1;
+          next = next + 1 == stages ? 0 : next + 1;
+        }
+        const uint32_t kt = base + cur_slot * S::stage;
+        const uint32_t ks_s = base + S::scales + cur_slot * S::per_stage;
+        detail::process_fp8_tile(kt, ks_s, qa, qs, p.pv_tau, lane, m, l, o, o16, acc_n);
+      }
+    } else {
+      const int gid = lane >> 2;
+      const int qr0 = row0_init + gid, qr1 = qr0 + 8;
+      const bool is_tgt[2] = {qr0 >= p.tara.target_begin && qr0 < p.tara.target_end,
+                              qr1 >= p.tara.target_begin && qr1 < p.tara.target_end};
+      const float qt[2] = {is_tgt[0] ? p.tara.row_times[qr0] : 0.f, is_tgt[1] ? p.tara.row_times[qr1] : 0.f};
+      const int h_base = h_init * p.tiles;
+      const int t_first = p.tara.source_begin / tile;
+      const int t_last = (p.tara.source_end - 1) / tile;
+      const int n_src = t_last - t_first + 1;
+      float m0[2] = {-INFINITY, -INFINITY}, l0[2] = {0.f, 0.f};
+
+      for (int j = 0; j < stages - 1; ++j) {
+        if (j < n_src) issue_toff(j, h_base + t_first + j);
+        cp_commit();
+      }
+      int slot = 0, next = stages - 1;
+      for (int j = 0; j < n_src; ++j) {
+        const int cur_slot = (stages == 2) ? (j & 1) : slot;
+        const int nxt_slot = (stages == 2) ? (cur_slot ^ 1) : next;
+        cp_wait<stages - 2>();
+        __syncthreads();
+        if (j + stages - 1 < n_src) issue_toff(nxt_slot, h_base + t_first + j + stages - 1);
+        cp_commit();
+        if constexpr (stages != 2) {
+          slot = slot + 1 == stages ? 0 : slot + 1;
+          next = next + 1 == stages ? 0 : next + 1;
+        }
+        const uint32_t kt = base + cur_slot * S::stage;
+        const uint32_t ks_s = base + S::scales + cur_slot * S::per_stage;
+        process_fp8_tile_tara_src(kt, ks_s, qa, qs, p.pv_tau, lane, t_first + j, is_tgt, qt, p.tara, m0, l0, m, l, o,
+                                  o16, acc_n);
+      }
+      cp_wait<0>();
+      __syncthreads();
+      if (acc_n > 0) {
+        flush_f16(o16, o);
+        acc_n = 0;
+      }
+      tara_finish_phase1(p.tara, is_tgt, qs, PvFp8::shift, m0, l0, m, l, o);
+
+      const int n_before = t_first;
+      const int n_after = p.tiles - 1 - t_last;
+      const int n_interior = n_before + n_after;
+      const bool bdy_left = (p.tara.source_begin % tile) != 0;
+      const bool bdy_right = (p.tara.source_end % tile) != 0 && (t_last != t_first);
+      const int n_other = n_interior + (bdy_left ? 1 : 0) + (bdy_right ? 1 : 0);
+      auto other_tile = [&](int idx) -> int {
+        if (idx < n_before) return idx;
+        if (idx < n_interior) return t_last + 1 + (idx - n_before);
+        if (bdy_left && idx == n_interior) return t_first;
+        return t_last;
+      };
+      for (int j = 0; j < stages - 1; ++j) {
+        if (j < n_other) issue_toff(j, h_base + other_tile(j));
+        cp_commit();
+      }
+      slot = 0;
+      next = stages - 1;
+      for (int j = 0; j < n_other; ++j) {
+        const int cur_slot = (stages == 2) ? (j & 1) : slot;
+        const int nxt_slot = (stages == 2) ? (cur_slot ^ 1) : next;
+        cp_wait<stages - 2>();
+        __syncthreads();
+        if (j + stages - 1 < n_other) issue_toff(nxt_slot, h_base + other_tile(j + stages - 1));
+        cp_commit();
+        if constexpr (stages != 2) {
+          slot = slot + 1 == stages ? 0 : slot + 1;
+          next = next + 1 == stages ? 0 : next + 1;
+        }
+        const uint32_t kt = base + cur_slot * S::stage;
+        const uint32_t ks_s = base + S::scales + cur_slot * S::per_stage;
+        if (j < n_interior) {
+          detail::process_fp8_tile(kt, ks_s, qa, qs, p.pv_tau, lane, m, l, o, o16, acc_n);
+        } else {
+          process_fp8_tile_tara_non_src(kt, ks_s, qa, qs, p.pv_tau, lane, other_tile(j), p.tara, m, l, o, o16, acc_n);
+        }
+      }
     }
     if (acc_n > 0) flush_f16(o16, o);
     cp_wait<0>();
@@ -593,13 +889,18 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
 }
 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads, int kv_rows) {
+               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads, int kv_rows,
+               const TemporalBias& tara) {
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
   const int eff_kv = kv_rows > 0 ? kv_rows : rows;
+  const TemporalBias active_tara = tara.active() ? tara : TemporalBias{};
+  if (active_tara.active() && (path == Path::mma_int8 || path == Path::mma_fp4)) {
+    throw std::runtime_error("dense attention: TARA temporal alignment requires mma_fp8 or mma_int8_f16");
+  }
   auto make_params = [&](float pv_tau) {
     const float pv_eps = pv_tau > -120.f ? std::exp2(pv_tau) : 0.f;
     return Params{src, order, ops, rows, div_up(eff_kv, tile), heads, eff_out_heads, out, pv_tau, pv_eps, true,
-                  nullptr, 0, 0, {}};
+                  nullptr, 0, 0, {}, active_tara};
   };
   switch (path) {
     case Path::mma_int8_f16: return dispatch<PvF16>(make_params(PvF16::pv_tau), shape, stream);

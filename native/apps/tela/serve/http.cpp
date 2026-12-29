@@ -248,10 +248,12 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     } catch (const admission::Exhausted& ex) {
       throw BadRequest(std::string("host RAM budget exceeded while loading request refs: ") + ex.what(), "refs");
     }
-    ref_grant.back([&] { media = load_render_refs(eager_refs, job.frames, ref_fps); });
-  } else {
-    media = load_render_refs(eager_refs, job.frames, ref_fps);
+    // Back the reservation before decoding media so load_render_refs does not call
+    // gpu::require_host_memory (which refreshes the ledger exclusively) while holding
+    // the shared ledger gate (#562). ScopeGuard tears down ref_grant on any exit/throw.
+    ref_grant.back([] {});
   }
+  media = load_render_refs(eager_refs, job.frames, ref_fps);
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));

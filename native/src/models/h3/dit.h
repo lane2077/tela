@@ -243,6 +243,8 @@ struct Buffers {
   norm::Range* ranges = nullptr;
   int timesteps = 0, range_count = 0;
   void* plan_state = nullptr;
+  float* tara_times = nullptr;
+  attn::TemporalBias tara{};
 
   __nv_bfloat16* text_rope = nullptr;
   std::int32_t* text_order = nullptr;

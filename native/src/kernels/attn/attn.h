@@ -41,6 +41,23 @@ struct Rows {
   Reuse reuse = Reuse::none;
 };
 
+struct TemporalBias {
+  const float* row_times = nullptr;
+  int target_begin = 0, target_end = 0;
+  int source_begin = 0, source_end = 0;
+  float strength_log2 = 0.f;
+  float window = 0.2f;
+  float inv_falloff = 4.0f;
+  float cap_log2 = 0.f;
+  float mass_log2 = 0.f;
+  bool redistribute = true;
+
+  bool active() const noexcept {
+    return row_times != nullptr && target_end > target_begin && source_end > source_begin &&
+           ((strength_log2 > 0.f && cap_log2 > 0.f) || (redistribute && mass_log2 != 0.f));
+  }
+};
+
 struct Plan {
   Keys keys = Keys::all;
   const std::int32_t* order = nullptr;
@@ -77,6 +94,7 @@ struct Args {
   const __nv_bfloat16* v = nullptr;
   long long q_row_stride = 0, kv_row_stride = 0;
   int kv_rows = 0;
+  TemporalBias tara{};
 };
 
 std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0);

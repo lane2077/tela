@@ -74,8 +74,6 @@ __global__ void __launch_bounds__(k_tma_threads, 2)
     qs[0] = fmaxf(qs[0], 0.f);
     qs[1] = fmaxf(qs[1], 0.f);
 
-    const int step_dir = p.reverse_kv ? -1 : 1;
-    int tile_off = h_init * p.tiles + (p.reverse_kv ? (p.tiles - 1) : 0);
     auto issue_tma = [&](int slot, int toff) {
       if (tid == 0) {
         unsigned char* st_ptr = smem + slot * S::stage;
@@ -87,10 +85,8 @@ __global__ void __launch_bounds__(k_tma_threads, 2)
       }
     };
 
-    if (0 < p.tiles) {
-      issue_tma(0, tile_off);
-      tile_off += step_dir;
-    }
+    const bool tara_cta = p.tara.row_times != nullptr &&
+                          (meta[2] + k_tma_block_rows > p.tara.target_begin) && (meta[2] < p.tara.target_end);
 
     float l[2] = {0.f, 0.f};
     float o[16][4];
@@ -101,19 +97,88 @@ __global__ void __launch_bounds__(k_tma_threads, 2)
     for (int nt = 0; nt < 16; ++nt) o16[nt][0] = o16[nt][1] = 0u;
     int acc_n = 0;
 
-    for (int j = 0; j < p.tiles; ++j) {
-      const int cur_slot = j & 1;
-      const int nxt_slot = cur_slot ^ 1;
-      tma::mbarrier_wait_parity(&full[cur_slot], (phase_mask >> cur_slot) & 1u);
-      phase_mask ^= (1u << cur_slot);
-      __syncthreads();
-      if (j + 1 < p.tiles) {
-        issue_tma(nxt_slot, tile_off);
+    if (!tara_cta) {
+      const int step_dir = p.reverse_kv ? -1 : 1;
+      int tile_off = h_init * p.tiles + (p.reverse_kv ? (p.tiles - 1) : 0);
+      if (0 < p.tiles) {
+        issue_tma(0, tile_off);
         tile_off += step_dir;
       }
-      const std::uint32_t kt = base + std::uint32_t(cur_slot * S::stage);
-      const std::uint32_t ks_s = base + std::uint32_t(S::scales + cur_slot * S::per_stage);
-      process_fp8_tile(kt, ks_s, qa, qs, p.pv_tau, lane, m, l, o, o16, acc_n);
+      for (int j = 0; j < p.tiles; ++j) {
+        const int cur_slot = j & 1;
+        const int nxt_slot = cur_slot ^ 1;
+        tma::mbarrier_wait_parity(&full[cur_slot], (phase_mask >> cur_slot) & 1u);
+        phase_mask ^= (1u << cur_slot);
+        __syncthreads();
+        if (j + 1 < p.tiles) {
+          issue_tma(nxt_slot, tile_off);
+          tile_off += step_dir;
+        }
+        const std::uint32_t kt = base + std::uint32_t(cur_slot * S::stage);
+        const std::uint32_t ks_s = base + std::uint32_t(S::scales + cur_slot * S::per_stage);
+        process_fp8_tile(kt, ks_s, qa, qs, p.pv_tau, lane, m, l, o, o16, acc_n);
+      }
+    } else {
+      const int gid = lane >> 2;
+      const int qr0 = row0_init + gid, qr1 = qr0 + 8;
+      const bool is_tgt[2] = {qr0 >= p.tara.target_begin && qr0 < p.tara.target_end,
+                              qr1 >= p.tara.target_begin && qr1 < p.tara.target_end};
+      const float qt[2] = {is_tgt[0] ? p.tara.row_times[qr0] : 0.f, is_tgt[1] ? p.tara.row_times[qr1] : 0.f};
+      const int h_base = h_init * p.tiles;
+      const int t_first = p.tara.source_begin / tile;
+      const int t_last = (p.tara.source_end - 1) / tile;
+      const int n_src = t_last - t_first + 1;
+      float m0[2] = {-INFINITY, -INFINITY}, l0[2] = {0.f, 0.f};
+
+      // Phase 1: motion video tiles [t_first .. t_last]
+      if (n_src > 0) issue_tma(0, h_base + t_first);
+      for (int j = 0; j < n_src; ++j) {
+        const int cur_slot = j & 1;
+        const int nxt_slot = cur_slot ^ 1;
+        tma::mbarrier_wait_parity(&full[cur_slot], (phase_mask >> cur_slot) & 1u);
+        phase_mask ^= (1u << cur_slot);
+        __syncthreads();
+        if (j + 1 < n_src) issue_tma(nxt_slot, h_base + t_first + j + 1);
+        const std::uint32_t kt = base + std::uint32_t(cur_slot * S::stage);
+        const std::uint32_t ks_s = base + std::uint32_t(S::scales + cur_slot * S::per_stage);
+        process_fp8_tile_tara_src(kt, ks_s, qa, qs, p.pv_tau, lane, t_first + j, is_tgt, qt, p.tara, m0, l0, m, l, o,
+                                  o16, acc_n);
+      }
+      if (acc_n > 0) {
+        ptx::flush_f16(o16, o);
+        acc_n = 0;
+      }
+      tara_finish_phase1(p.tara, is_tgt, qs, PvFp8::shift, m0, l0, m, l, o);
+
+      // Phase 2: all remaining non-motion tiles (interior fast path + up to 2 boundary tiles)
+      const int n_before = t_first;
+      const int n_after = p.tiles - 1 - t_last;
+      const int n_interior = n_before + n_after;
+      const bool bdy_left = (p.tara.source_begin % tile) != 0;
+      const bool bdy_right = (p.tara.source_end % tile) != 0 && (t_last != t_first);
+      const int n_other = n_interior + (bdy_left ? 1 : 0) + (bdy_right ? 1 : 0);
+      auto other_tile = [&](int idx) -> int {
+        if (idx < n_before) return idx;
+        if (idx < n_interior) return t_last + 1 + (idx - n_before);
+        if (bdy_left && idx == n_interior) return t_first;
+        return t_last;
+      };
+      if (n_other > 0) issue_tma(0, h_base + other_tile(0));
+      for (int j = 0; j < n_other; ++j) {
+        const int cur_slot = j & 1;
+        const int nxt_slot = cur_slot ^ 1;
+        tma::mbarrier_wait_parity(&full[cur_slot], (phase_mask >> cur_slot) & 1u);
+        phase_mask ^= (1u << cur_slot);
+        __syncthreads();
+        if (j + 1 < n_other) issue_tma(nxt_slot, h_base + other_tile(j + 1));
+        const std::uint32_t kt = base + std::uint32_t(cur_slot * S::stage);
+        const std::uint32_t ks_s = base + std::uint32_t(S::scales + cur_slot * S::per_stage);
+        if (j < n_interior) {
+          process_fp8_tile(kt, ks_s, qa, qs, p.pv_tau, lane, m, l, o, o16, acc_n);
+        } else {
+          process_fp8_tile_tara_non_src(kt, ks_s, qa, qs, p.pv_tau, lane, other_tile(j), p.tara, m, l, o, o16, acc_n);
+        }
+      }
     }
     if (acc_n > 0) ptx::flush_f16(o16, o);
     const int h_ep = meta[1], row0_ep = meta[2] + (tid >> 5) * 16;

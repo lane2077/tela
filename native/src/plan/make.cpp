@@ -551,6 +551,43 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     settings.reuse_anchor = n;
   } else if (k == "ref-cache") {
     parse_ref_cache(settings, key, value);
+  } else if (k == "tara") {
+    const std::string low = parse::ascii_lower(value);
+    if (low.empty() || low == "on" || low == "1" || low == "true" || low == "redistribute") {
+      settings.tara = true;
+      settings.tara_redistribute = true;
+    } else if (low == "bias" || low == "bias-only" || low == "bias_only") {
+      settings.tara = true;
+      settings.tara_redistribute = false;
+    } else if (low == "off" || low == "0" || low == "false") {
+      settings.tara = false;
+    } else {
+      fail(key, value, "off, on, redistribute, or bias");
+    }
+  } else if (k == "tara-strength") {
+    const float v = number<float>(key, value, value);
+    if (!(std::isfinite(v) && v >= 0.f)) fail(key, value, "must be a finite number >= 0");
+    settings.tara_strength = v;
+  } else if (k == "tara-window") {
+    const float v = number<float>(key, value, value);
+    if (!(std::isfinite(v) && v >= 0.f)) fail(key, value, "must be a finite number >= 0");
+    settings.tara_window = v;
+  } else if (k == "tara-falloff") {
+    const float v = number<float>(key, value, value);
+    if (!(std::isfinite(v) && v > 0.f)) fail(key, value, "must be positive and finite");
+    settings.tara_falloff = v;
+  } else if (k == "tara-cap") {
+    const float v = number<float>(key, value, value);
+    if (!(std::isfinite(v) && v >= 0.f)) fail(key, value, "must be a finite number >= 0");
+    settings.tara_cap = v;
+  } else if (k == "tara-mass") {
+    const float v = number<float>(key, value, value);
+    if (!(std::isfinite(v) && v > 0.f && v <= 4.f)) fail(key, value, "must be in (0, 4]");
+    settings.tara_mass = v;
+  } else if (k == "tara-video-index") {
+    const int v = number<int>(key, value, value);
+    if (v < 1) fail(key, value, "must be 1 or more");
+    settings.tara_video_index = v;
   } else {
     return false;
   }

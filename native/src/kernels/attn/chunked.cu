@@ -1039,7 +1039,8 @@ void dense_consume_reuse_tail(const DenseCtx& ctx, const __nv_bfloat16* reuse_kv
   launch_dense_scatter<true>(ctx, QkvChunkView{reuse_kv, nullptr, nullptr, 0}, ctx.queries, reusable, stream);
 }
 
-void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
+void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
+                          const TemporalBias& tara) {
   const int eff_out_heads = out_heads > 0 ? out_heads : ctx.total_heads;
   const bool pdl = tela::kernels::device_supports_pdl();
   if (ctx.rows < ctx.tiles * tile) {
@@ -1065,6 +1066,7 @@ void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, 
   Source src{};
   src.queries = ctx.queries;
   if (ctx.path == Path::mma_fp4) {
+    if (tara.active()) throw std::runtime_error("dense_finish_and_run: temporal alignment does not support mma_fp4");
     repack_dense_int8_to_fp4_120a(ctx.ops, ctx.rows, ctx.heads, stream);
     const Shape fp4_shape = pick_fp4_shape_120a(
         Device{ptx::device_sm_count(), std::size_t(ptx::device_smem_per_block_optin()), 0}, Fp4PvMode::fp8);
@@ -1072,7 +1074,7 @@ void dense_finish_and_run(const DenseCtx& ctx, Shape shape, __nv_bfloat16* out, 
                        eff_out_heads);
     return;
   }
-  run_dense(ctx.path, src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops, shape, out, stream, eff_out_heads);
+  run_dense(ctx.path, src, ctx.dense_order, ctx.rows, ctx.heads, ctx.ops, shape, out, stream, eff_out_heads, 0, tara);
 }
 
 SparkCtx spark_begin(Path path, int rows, int queries, int heads, int video_tokens, float topk, bool odd_cached,

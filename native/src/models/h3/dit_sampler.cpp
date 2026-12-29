@@ -90,6 +90,64 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
                     diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion, false));
 }
 
+attn::TemporalBias build_tara_bias(const plan::Settings& attention, const layout::Layout& lay, float* dev_times,
+                                   cudaStream_t stream) {
+  if (!attention.tara || dev_times == nullptr || lay.rows <= 0) return {};
+  int ta = 0, tb = 0, t_frames = 0;
+  int sa = 0, sb = 0, s_frames = 0;
+  int video_idx = 0;
+  for (const layout::Segment& seg : lay.segments) {
+    if (seg.kind == layout::Kind::video) {
+      ta = seg.begin;
+      tb = seg.end;
+      t_frames = seg.t;
+    } else if (seg.kind == layout::Kind::ref_img && seg.t > 1) {
+      ++video_idx;
+      if (video_idx == attention.tara_video_index) {
+        sa = seg.begin;
+        sb = seg.end;
+        s_frames = seg.t;
+      }
+    }
+  }
+  if (tb <= ta || sb <= sa || t_frames <= 0 || s_frames <= 0) return {};
+  if (s_frames < t_frames) {
+    const int rows_per_t = (tb - ta) / t_frames;
+    tb = ta + s_frames * rows_per_t;
+  }
+  const double t_origin = lay.positions[std::size_t(lay.engine_row[ta]) * 3 + 0];
+  const double s_origin = lay.positions[std::size_t(lay.engine_row[sa]) * 3 + 0];
+  std::vector<float> times(std::size_t(lay.rows), 0.f);
+  for (int r = sa; r < sb; ++r) {
+    times[std::size_t(r)] = float((lay.positions[std::size_t(lay.engine_row[r]) * 3 + 0] - s_origin) / 40.0);
+  }
+  for (int r = ta; r < tb; ++r) {
+    times[std::size_t(r)] = float((lay.positions[std::size_t(lay.engine_row[r]) * 3 + 0] - t_origin) / 40.0);
+  }
+  upload(dev_times, times, stream);
+  constexpr float k_log2e = 1.4426950408889634f;
+  attn::TemporalBias bias{};
+  bias.row_times = dev_times;
+  bias.target_begin = ta;
+  bias.target_end = tb;
+  bias.source_begin = sa;
+  bias.source_end = sb;
+  bias.strength_log2 = attention.tara_strength * k_log2e;
+  bias.window = attention.tara_window;
+  bias.inv_falloff = 1.f / attention.tara_falloff;
+  bias.cap_log2 = attention.tara_cap * k_log2e;
+  bias.mass_log2 = std::log2(attention.tara_mass);
+  bias.redistribute = attention.tara_redistribute;
+  log("tara", std::string(bias.redistribute ? "redistribute" : "bias") +
+                  " src=[" + std::to_string(sa) + "," + std::to_string(sb) + ") tgt=[" + std::to_string(ta) + "," +
+                  std::to_string(tb) + ") strength=" + std::to_string(attention.tara_strength) +
+                  " window=" + std::to_string(attention.tara_window) +
+                  " falloff=" + std::to_string(attention.tara_falloff) +
+                  " cap=" + std::to_string(attention.tara_cap) +
+                  " mass=" + std::to_string(attention.tara_mass));
+  return bias;
+}
+
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {
   const layout::Layout& layout = request.active_layout(request.sigmas.front());
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
@@ -143,6 +201,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
     }
   }
   plan::begin(attention, layout.plan, k_plan_dims, model.plan, b.plan_state, stream);
+  b.tara = build_tara_bias(attention, layout, b.tara_times, stream);
   plan::record_ref_cache_perf(attention, layout.plan, eval_count, model.plan);
 }
 
@@ -153,6 +212,7 @@ void rebind_layout(Model& model, const plan::Settings& attention, const layout::
   embed::build_rope(b.positions, lay.rows, model.weights.inv_freq, rope, stream);
   plan::release_caches(res);
   plan::begin(attention, lay.plan, k_plan_dims, res, state, stream);
+  b.tara = build_tara_bias(attention, lay, b.tara_times, stream);
 }
 
 }
@@ -345,6 +405,8 @@ struct CfgState {
   norm::Range* ranges = nullptr;
   std::int32_t* row_mod = nullptr;
   void* plan_state = nullptr;
+  float* tara_times = nullptr;
+  attn::TemporalBias tara{};
   int range_count = 0;
   int row_mod_stride = 0;
   Request req;
@@ -378,6 +440,8 @@ struct CfgSwapGuard {
     std::swap(b.row_mod, cfg.row_mod);
     std::swap(b.row_mod_stride, cfg.row_mod_stride);
     std::swap(b.plan_state, cfg.plan_state);
+    std::swap(b.tara_times, cfg.tara_times);
+    std::swap(b.tara, cfg.tara);
     std::swap(model.plan, cfg.plan);
   }
   CfgSwapGuard(Model& m, CfgState& c) noexcept : model(m), cfg(c) {
@@ -398,6 +462,7 @@ void carve_cfg_arena(Bump& b, CfgState& cfg, std::size_t floats, int text_u, int
   cfg.ranges = b.alloc<norm::Range>(std::size_t(steps) * cfg.range_count, 256);
   cfg.row_mod = cfg.row_mod_stride > 0 ? b.alloc<std::int32_t>(std::size_t(steps) * cfg.row_mod_stride, 256) : nullptr;
   cfg.plan_state = b.alloc<std::byte>(plan_state_bytes, 256);
+  cfg.tara_times = b.alloc<float>(std::size_t(u_rows), 256);
 }
 
 std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attention,
@@ -476,6 +541,7 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   cfg.plan = plan::open(attention);
   cfg.plan_open = true;
   plan::begin(attention, u_layout.plan, k_plan_dims, cfg.plan, cfg.plan_state, stream);
+  cfg.tara = detail::build_tara_bias(attention, u_layout, cfg.tara_times, stream);
 }
 
 void upload_request_inputs(Model& model, const Request& request, cudaStream_t stream) {
@@ -869,6 +935,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
               max_over_layouts(*request, false, [&](const layout::Layout& l) { return plan::state_bytes(mode_attn, l.plan, k_plan_dims); }),
               setup, head);
   }
+  slots.add(b.tara_times, std::size_t(s.rows), setup, head);
   slots.add(b.text_rope, std::size_t(s.text) * 3 * rope_freqs * 4, setup, head);
   slots.add(b.text_order, std::size_t(heads) * s.text, setup, head);
   slots.add(b.text_range, 1, setup, head);

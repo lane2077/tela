@@ -363,8 +363,11 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
                   },
                   [&](const __nv_bfloat16* tail) { attn::chunked::dense_consume_reuse_tail(dctx, tail, stream); });
       perf::Range nvtx_attn("attention");
-      attn::chunked::dense_finish_and_run(dctx, dense_shape, g_out, stream, heads);
+      attn::chunked::dense_finish_and_run(dctx, dense_shape, g_out, stream, heads, b.tara);
     } else {
+      if (b.tara.active()) {
+        throw std::runtime_error("TARA temporal alignment is not yet enabled on Spark sparse steps; use --spark off");
+      }
       std::int32_t* g_key_perm = key_perm + std::size_t(h0) * st.sparse_rows;
       std::int32_t* g_query_perm =
           (want_reuse && rows.reuse != attn::Reuse::load) ? g_key_perm : (query_perm + std::size_t(h0) * st.sparse_rows);
@@ -419,10 +422,16 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
-                  .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn};
+                  .path = precision.dense, .workspace = attn_ws.data, .workspace_bytes = attn_ws.bytes, .out = b.attn,
+                  .tara = b.tara};
   perf::Range nvtx_attn("attention");
   const attn::Plan plan = plan::make(attention, at, rows, args, model.plan, b.plan_state, b.plan_scratch, stream);
-  if (plan.keys != attn::Keys::all) args.path = precision.sparse;
+  if (plan.keys != attn::Keys::all) {
+    if (b.tara.active()) {
+      throw std::runtime_error("TARA temporal alignment is not yet enabled on Spark sparse steps; use --spark off");
+    }
+    args.path = precision.sparse;
+  }
   attn::attend(args, plan, stream);
   plan::finish(attention, at, plan, model.plan, b.plan_state, b.attn, stream);
 }

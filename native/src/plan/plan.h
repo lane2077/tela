@@ -56,6 +56,14 @@ struct Settings {
   CudaGraph cuda_graph = CudaGraph::auto_;
   RefCache ref_cache = RefCache::off;
   std::uint64_t ref_cache_mask = 0;
+  bool tara = false;
+  bool tara_redistribute = true;
+  float tara_strength = 2.0f;
+  float tara_window = 0.2f;
+  float tara_falloff = 0.25f;
+  float tara_cap = 10.0f;
+  float tara_mass = 0.8f;
+  int tara_video_index = 1;
   bool operator==(const Settings&) const = default;
 };
 
