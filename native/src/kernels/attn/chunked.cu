@@ -1163,7 +1163,8 @@ void spark_even_reblock(const SparkCtx& ctx, cudaStream_t stream) {
   reblock_chunked(ctx.q_samples_bf16, ctx.k_eng, ctx.k_scale_eng, domain, ctx.workspace, ctx.key_perm, stream);
 }
 
-void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
+void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads,
+                          const TemporalBias& tara) {
   const int eff_out_heads = out_heads > 0 ? out_heads : ctx.total_heads;
   const dim3 tile_grid(ctx.dims.tiles, ctx.dims.heads);
   if (ctx.mode == SparkMode::odd_direct) {
@@ -1208,7 +1209,8 @@ void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t 
   CUDA_CHECK(cudaGetLastError());
 
   spark::route(ctx.dims, ctx.b, stream);
-  spark::run_exact(ctx.dims, ctx.query_perm, ctx.order, ctx.b, out, ctx.path, stream, ctx.is_fp8_v, eff_out_heads);
+  spark::run_exact(ctx.dims, ctx.query_perm, ctx.order, ctx.b, out, ctx.path, stream, ctx.is_fp8_v, eff_out_heads,
+                   tara);
 }
 
 }

@@ -102,6 +102,7 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
   const Dims dims = validate(src, a);
   const Buffers b = carve(workspace, dims);
   if (path == Path::mma_fp4) {
+    if (a.tara.active()) throw std::runtime_error("run_spark: TARA temporal alignment does not support mma_fp4");
     run_spark_fp4_120a(src, dims, a.query_permutation, a.key_permutation, order, b, out, k_default_fp4_pv_mode, stream);
     return;
   }
@@ -115,7 +116,7 @@ void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t
     quantize_and_summarize_kv(src, dims, a.key_permutation, order, b, stream, is_fp8_v, false);
   }
   route(dims, b, stream);
-  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v);
+  run_exact(dims, a.query_permutation, order, b, out, path, stream, is_fp8_v, 0, a.tara);
 }
 
 void run_spark_ordered(const Source& src, const SparkArgs& a, const std::int32_t* order, void* workspace, __nv_bfloat16* out,

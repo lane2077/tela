@@ -9,6 +9,7 @@ struct Segment {
   int begin = 0;
   int end = 0;
   bool is_sparse = false;
+  bool is_guide = false;
 };
 
 struct Layout {

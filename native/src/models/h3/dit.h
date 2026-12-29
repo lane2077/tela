@@ -245,6 +245,8 @@ struct Buffers {
   void* plan_state = nullptr;
   float* tara_times = nullptr;
   attn::TemporalBias tara{};
+  float* tara_spark_times = nullptr;
+  attn::TemporalBias tara_spark{};
 
   __nv_bfloat16* text_rope = nullptr;
   std::int32_t* text_order = nullptr;

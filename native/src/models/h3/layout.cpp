@@ -121,8 +121,8 @@ Layout regroup(std::span<const Segment> segments, std::span<const double> positi
   layout.plan.segments.reserve(layout.segments.size());
   bool has_cond = false;
   for (const Segment& s : layout.segments) {
-    layout.plan.segments.push_back(
-        {s.begin, s.end, s.kind == Kind::video || (s.kind == Kind::ref_img && s.t > 1)});
+    const bool guide = s.kind == Kind::ref_img && s.t > 1;
+    layout.plan.segments.push_back({s.begin, s.end, s.kind == Kind::video || guide, guide});
     if (s.kind == Kind::cond || s.kind == Kind::cond_audio) has_cond = true;
   }
   int plan_tail = layout.reusable_begin;

@@ -93,6 +93,7 @@ struct SparkArgs {
   float topk = 0;
   const std::int32_t* query_permutation = nullptr;
   const std::int32_t* key_permutation = nullptr;
+  TemporalBias tara{};
 };
 
 std::size_t spark_bytes(int rows, int heads);

@@ -91,7 +91,8 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
 }
 
 attn::TemporalBias build_tara_bias(const plan::Settings& attention, const layout::Layout& lay, float* dev_times,
-                                   cudaStream_t stream) {
+                                   float* dev_spark_times, attn::TemporalBias* spark_out, cudaStream_t stream) {
+  if (spark_out) *spark_out = {};
   if (!attention.tara || dev_times == nullptr || lay.rows <= 0) return {};
   int ta = 0, tb = 0, t_frames = 0;
   int sa = 0, sb = 0, s_frames = 0;
@@ -117,7 +118,7 @@ attn::TemporalBias build_tara_bias(const plan::Settings& attention, const layout
   }
   const double t_origin = lay.positions[std::size_t(lay.engine_row[ta]) * 3 + 0];
   const double s_origin = lay.positions[std::size_t(lay.engine_row[sa]) * 3 + 0];
-  std::vector<float> times(std::size_t(lay.rows), 0.f);
+  std::vector<float> times(std::size_t(lay.rows), -1.f);
   for (int r = sa; r < sb; ++r) {
     times[std::size_t(r)] = float((lay.positions[std::size_t(lay.engine_row[r]) * 3 + 0] - s_origin) / 40.0);
   }
@@ -138,6 +139,29 @@ attn::TemporalBias build_tara_bias(const plan::Settings& attention, const layout
   bias.cap_log2 = attention.tara_cap * k_log2e;
   bias.mass_log2 = std::log2(attention.tara_mass);
   bias.redistribute = attention.tara_redistribute;
+  if (spark_out && dev_spark_times != nullptr) {
+    const plan::spark::SparkOrder ord = plan::spark::order(lay.plan);
+    std::vector<float> stimes(std::size_t(lay.rows), -1.f);
+    int sp_sa = -1, sp_sb = -1;
+    for (int i = 0; i < lay.rows; ++i) {
+      const int seg_r = ord.rows[std::size_t(i)];
+      stimes[std::size_t(i)] = times[std::size_t(seg_r)];
+      if (seg_r >= sa && seg_r < sb) {
+        if (sp_sa < 0) sp_sa = i;
+        sp_sb = i + 1;
+      }
+    }
+    if (sp_sa >= ord.sparse_rows && sp_sb > sp_sa && (sp_sb - sp_sa) == (sb - sa)) {
+      upload(dev_spark_times, stimes, stream);
+      attn::TemporalBias sbias = bias;
+      sbias.row_times = dev_spark_times;
+      sbias.target_begin = 0;
+      sbias.target_end = ord.sparse_rows;
+      sbias.source_begin = sp_sa;
+      sbias.source_end = sp_sb;
+      *spark_out = sbias;
+    }
+  }
   log("tara", std::string(bias.redistribute ? "redistribute" : "bias") +
                   " src=[" + std::to_string(sa) + "," + std::to_string(sb) + ") tgt=[" + std::to_string(ta) + "," +
                   std::to_string(tb) + ") strength=" + std::to_string(attention.tara_strength) +
@@ -201,7 +225,7 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
     }
   }
   plan::begin(attention, layout.plan, k_plan_dims, model.plan, b.plan_state, stream);
-  b.tara = build_tara_bias(attention, layout, b.tara_times, stream);
+  b.tara = build_tara_bias(attention, layout, b.tara_times, b.tara_spark_times, &b.tara_spark, stream);
   plan::record_ref_cache_perf(attention, layout.plan, eval_count, model.plan);
 }
 
@@ -212,7 +236,7 @@ void rebind_layout(Model& model, const plan::Settings& attention, const layout::
   embed::build_rope(b.positions, lay.rows, model.weights.inv_freq, rope, stream);
   plan::release_caches(res);
   plan::begin(attention, lay.plan, k_plan_dims, res, state, stream);
-  b.tara = build_tara_bias(attention, lay, b.tara_times, stream);
+  b.tara = build_tara_bias(attention, lay, b.tara_times, b.tara_spark_times, &b.tara_spark, stream);
 }
 
 }
@@ -407,6 +431,8 @@ struct CfgState {
   void* plan_state = nullptr;
   float* tara_times = nullptr;
   attn::TemporalBias tara{};
+  float* tara_spark_times = nullptr;
+  attn::TemporalBias tara_spark{};
   int range_count = 0;
   int row_mod_stride = 0;
   Request req;
@@ -442,6 +468,8 @@ struct CfgSwapGuard {
     std::swap(b.plan_state, cfg.plan_state);
     std::swap(b.tara_times, cfg.tara_times);
     std::swap(b.tara, cfg.tara);
+    std::swap(b.tara_spark_times, cfg.tara_spark_times);
+    std::swap(b.tara_spark, cfg.tara_spark);
     std::swap(model.plan, cfg.plan);
   }
   CfgSwapGuard(Model& m, CfgState& c) noexcept : model(m), cfg(c) {
@@ -463,6 +491,7 @@ void carve_cfg_arena(Bump& b, CfgState& cfg, std::size_t floats, int text_u, int
   cfg.row_mod = cfg.row_mod_stride > 0 ? b.alloc<std::int32_t>(std::size_t(steps) * cfg.row_mod_stride, 256) : nullptr;
   cfg.plan_state = b.alloc<std::byte>(plan_state_bytes, 256);
   cfg.tara_times = b.alloc<float>(std::size_t(u_rows), 256);
+  cfg.tara_spark_times = b.alloc<float>(std::size_t(u_rows), 256);
 }
 
 std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attention,
@@ -541,7 +570,7 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   cfg.plan = plan::open(attention);
   cfg.plan_open = true;
   plan::begin(attention, u_layout.plan, k_plan_dims, cfg.plan, cfg.plan_state, stream);
-  cfg.tara = detail::build_tara_bias(attention, u_layout, cfg.tara_times, stream);
+  cfg.tara = detail::build_tara_bias(attention, u_layout, cfg.tara_times, cfg.tara_spark_times, &cfg.tara_spark, stream);
 }
 
 void upload_request_inputs(Model& model, const Request& request, cudaStream_t stream) {
@@ -936,6 +965,7 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
               setup, head);
   }
   slots.add(b.tara_times, std::size_t(s.rows), setup, head);
+  slots.add(b.tara_spark_times, std::size_t(s.rows), setup, head);
   slots.add(b.text_rope, std::size_t(s.text) * 3 * rope_freqs * 4, setup, head);
   slots.add(b.text_order, std::size_t(heads) * s.text, setup, head);
   slots.add(b.text_range, 1, setup, head);

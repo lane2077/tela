@@ -125,6 +125,7 @@ void spark_consume_reuse_tail(const SparkCtx& ctx, const __nv_bfloat16* reuse_kv
 
 void spark_even_reblock(const SparkCtx& ctx, cudaStream_t stream);
 
-void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0);
+void spark_finish_and_run(const SparkCtx& ctx, __nv_bfloat16* out, cudaStream_t stream, int out_heads = 0,
+                          const TemporalBias& tara = {});
 
 }

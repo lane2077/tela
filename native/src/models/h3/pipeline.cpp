@@ -1306,6 +1306,17 @@ class H3Pipeline final : public engine::Pipeline {
     const int base_nfes = prog_sigmas.size() >= 2 ? model::nfe_count(base_req.sampler, prog_sigmas) : 1;
     attach_dit_progress(model_, s, dit_progress, s.wplan.is_windowed() ? s.ctx_windows[0].layout.rows : s.request.layout.rows,
                         s.wplan.is_windowed() ? int(s.ctx_windows.size()) * base_nfes : base_nfes);
+    if (s.eff_attn.tara) {
+      auto keep_guides_exact = [](layout::Layout& lay) {
+        for (plan::Segment& seg : lay.plan.segments)
+          if (seg.is_guide) seg.is_sparse = false;
+      };
+      keep_guides_exact(s.request.layout);
+      keep_guides_exact(s.request.layout_no_kf);
+      keep_guides_exact(s.request.layout_uncond);
+      keep_guides_exact(s.request.layout_uncond_no_kf);
+      for (layout::Layout& ex : s.request.extra_layouts) keep_guides_exact(ex);
+    }
     mark = Clock::now();
     model::Result dit_res =
         s.wplan.is_windowed()

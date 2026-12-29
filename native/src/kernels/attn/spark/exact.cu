@@ -44,7 +44,14 @@ struct ExactParams {
   float2* split_ml;
   int video_tokens, queries, rows, heads, out_heads, tiles, padded, sink_first, dense_rows, splits;
   float pv_tau;
+  TemporalBias tara;
 };
+
+__device__ __forceinline__ float spark_tara_penalty_log2(float qt, float kt, const TemporalBias& tb) {
+  const float dt = fabsf(qt - kt);
+  const float excess = fmaxf(dt - tb.window, 0.f) * tb.inv_falloff;
+  return fminf(tb.cap_log2, tb.strength_log2 * excess * excess);
+}
 
 __global__ void __launch_bounds__(256) convert_v_to_e4m3(std::int8_t* __restrict__ data, std::size_t n_uint4) {
   const std::size_t stride = std::size_t(gridDim.x) * blockDim.x;
@@ -527,27 +534,174 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
     }
     if (tid < 32) ptx::cp_async16(base + ss_off + (buf << 9) + tid * 16, pm.k_scale + b * tile + tid * 2);
   };
-  if (kb_range[1] > kb_range[0]) stage_tile(kb_range[1] - 1, 0);
-  commit_copies();
-  int cur = 0;
+  const bool tara_tail = !IsSplit && pm.tara.row_times != nullptr && block_row0 < pm.video_tokens;
+  if (!tara_tail) {
+    if (kb_range[1] > kb_range[0]) stage_tile(kb_range[1] - 1, 0);
+    commit_copies();
+    int cur = 0;
 #pragma unroll 1
-  for (int kb = kb_range[1] - 1; kb >= kb_range[0]; --kb) {
+    for (int kb = kb_range[1] - 1; kb >= kb_range[0]; --kb) {
+      wait_copies<0>();
+      __syncthreads();
+      if (kb > kb_range[0]) stage_tile(kb - 1, cur ^ 1);
+      commit_copies();
+
+      const float2* ss = reinterpret_cast<const float2*>(smem + ss_off + (cur << 9));
+      const uint32_t sbase = base + (cur << 14);
+      float p[k_score_tiles][4];
+      float bmax[2] = {k_neg, k_neg};
+      bool has[2] = {true, true};
+      tile_qk_scores(sbase, qa, ss, qsc, lane, p, bmax);
+      tile_softmax_pv_fp8<false, PvSchedule::ldsm4_interleaved>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r,
+                                                                l_r, o_acc, o16, acc_n);
+      cur ^= 1;
+    }
+    wait_copies<0>();
+  } else {
+    const int qr0 = block_row0 + (tid >> 5) * 16 + (lane >> 2);
+    const int qr1 = qr0 + 8;
+    const int oq0 = (qr0 < pm.video_tokens) ? pm.query_permutation[std::size_t(h) * pm.video_tokens + qr0] : -1;
+    const int oq1 = (qr1 < pm.video_tokens) ? pm.query_permutation[std::size_t(h) * pm.video_tokens + qr1] : -1;
+    const float qt[2] = {oq0 >= 0 ? pm.tara.row_times[oq0] : -1.f, oq1 >= 0 ? pm.tara.row_times[oq1] : -1.f};
+    const bool is_tgt[2] = {qt[0] >= 0.f, qt[1] >= 0.f};
+    const int t_first = pm.tara.source_begin / tile;
+    const int t_last = (pm.tara.source_end - 1) / tile;
+    const int qd = lane & 3;
+    float m0[2] = {k_neg, k_neg}, l0[2] = {0.f, 0.f};
+    if (t_first <= t_last) stage_tile(t_first, 0);
+    commit_copies();
+    int cur = 0;
+#pragma unroll 1
+    for (int kb = t_first; kb <= t_last; ++kb) {
+      wait_copies<0>();
+      __syncthreads();
+      if (kb + 1 <= t_last) stage_tile(kb + 1, cur ^ 1);
+      commit_copies();
+      const float2* ss = reinterpret_cast<const float2*>(smem + ss_off + (cur << 9));
+      const uint32_t sbase = base + (cur << 14);
+      float p[k_score_tiles][4], p_bias[k_score_tiles][4];
+      float bmax_dummy[2] = {k_neg, k_neg}, top0[2] = {k_neg, k_neg}, bmax_b[2] = {k_neg, k_neg};
+      bool has_b[2] = {false, false};
+      tile_qk_scores(sbase, qa, ss, qsc, lane, p, bmax_dummy);
+      const int k_base = kb * tile;
+#pragma unroll
+      for (int nt = 0; nt < k_score_tiles; ++nt) {
+        const int k0 = k_base + key_of(nt * 8 + qd * 2);
+        const int k1 = k_base + key_of(nt * 8 + qd * 2 + 1);
+        const bool in0 = (k0 >= pm.tara.source_begin && k0 < pm.tara.source_end);
+        const bool in1 = (k1 >= pm.tara.source_begin && k1 < pm.tara.source_end);
+        const float kt0 = in0 ? pm.tara.row_times[k0] : 0.f;
+        const float kt1 = in1 ? pm.tara.row_times[k1] : 0.f;
+        const float o00 = (in0 && p[nt][0] > k_masked) ? p[nt][0] : k_neg;
+        const float o01 = (in1 && p[nt][1] > k_masked) ? p[nt][1] : k_neg;
+        const float o10 = (in0 && p[nt][2] > k_masked) ? p[nt][2] : k_neg;
+        const float o11 = (in1 && p[nt][3] > k_masked) ? p[nt][3] : k_neg;
+        p[nt][0] = o00; p[nt][1] = o01; p[nt][2] = o10; p[nt][3] = o11;
+        top0[0] = fmaxf(top0[0], fmaxf(o00, o01));
+        top0[1] = fmaxf(top0[1], fmaxf(o10, o11));
+        const float b00 = (o00 > k_masked) ? (o00 - (is_tgt[0] ? spark_tara_penalty_log2(qt[0], kt0, pm.tara) : 0.f)) : k_neg;
+        const float b01 = (o01 > k_masked) ? (o01 - (is_tgt[0] ? spark_tara_penalty_log2(qt[0], kt1, pm.tara) : 0.f)) : k_neg;
+        const float b10 = (o10 > k_masked) ? (o10 - (is_tgt[1] ? spark_tara_penalty_log2(qt[1], kt0, pm.tara) : 0.f)) : k_neg;
+        const float b11 = (o11 > k_masked) ? (o11 - (is_tgt[1] ? spark_tara_penalty_log2(qt[1], kt1, pm.tara) : 0.f)) : k_neg;
+        p_bias[nt][0] = b00; p_bias[nt][1] = b01; p_bias[nt][2] = b10; p_bias[nt][3] = b11;
+        if (b00 > k_masked || b01 > k_masked) { has_b[0] = true; bmax_b[0] = fmaxf(bmax_b[0], fmaxf(b00, b01)); }
+        if (b10 > k_masked || b11 > k_masked) { has_b[1] = true; bmax_b[1] = fmaxf(bmax_b[1], fmaxf(b10, b11)); }
+      }
+      if (pm.tara.redistribute) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          top0[r] = fmaxf(top0[r], __shfl_xor_sync(0xffffffffu, top0[r], 1));
+          top0[r] = fmaxf(top0[r], __shfl_xor_sync(0xffffffffu, top0[r], 2));
+          if (top0[r] > k_masked) {
+            if (top0[r] > m0[r]) { l0[r] *= ptx::ex2(m0[r] - top0[r]); m0[r] = top0[r]; }
+            float acc_l0 = 0.f;
+#pragma unroll
+            for (int nt = 0; nt < k_score_tiles; ++nt) {
+              if (p[nt][2 * r] > k_masked) acc_l0 += ptx::ex2(p[nt][2 * r] - m0[r]);
+              if (p[nt][2 * r + 1] > k_masked) acc_l0 += ptx::ex2(p[nt][2 * r + 1] - m0[r]);
+            }
+            l0[r] += acc_l0;
+          }
+        }
+      }
+      tile_softmax_pv_fp8<true, PvSchedule::ldsm4_interleaved>(p_bias, bmax_b, has_b, sbase + tile_bytes, lane,
+                                                               pm.pv_tau, m_r, l_r, o_acc, o16, acc_n);
+      cur ^= 1;
+    }
     wait_copies<0>();
     __syncthreads();
-    if (kb > kb_range[0]) stage_tile(kb - 1, cur ^ 1);
+    if (acc_n > 0) { ptx::flush_f16(o16, o_acc); acc_n = 0; }
+    if (pm.tara.redistribute) {
+#pragma unroll
+      for (int r = 0; r < 2; ++r) {
+        if (!is_tgt[r]) continue;
+        float lr_full = l_r[r];
+        lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 1);
+        lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 2);
+        float l0_full = l0[r];
+        l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 1);
+        l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 2);
+        if (lr_full > 0.f && l0_full > 0.f && m0[r] > k_masked) {
+          const float scale = exp2f(pm.tara.mass_log2 + 8.0f) * (l0_full / lr_full);
+          l_r[r] *= scale;
+#pragma unroll
+          for (int nt = 0; nt < out_tiles; ++nt) { o_acc[nt][2 * r] *= scale; o_acc[nt][2 * r + 1] *= scale; }
+          m_r[r] = m0[r];
+        }
+      }
+    }
+    const int n_before = t_first;
+    const int n_after = pm.tiles - 1 - t_last;
+    const int n_interior = n_before + n_after;
+    const bool bdy_left = (pm.tara.source_begin % tile) != 0;
+    const bool bdy_right = (pm.tara.source_end % tile) != 0 && (t_last != t_first);
+    const int n_other = n_interior + (bdy_left ? 1 : 0) + (bdy_right ? 1 : 0);
+    auto other_tile = [&](int idx) -> int {
+      if (idx < n_before) return idx;
+      if (idx < n_interior) return t_last + 1 + (idx - n_before);
+      if (bdy_left && idx == n_interior) return t_first;
+      return t_last;
+    };
+    if (n_other > 0) stage_tile(other_tile(0), 0);
     commit_copies();
-
-    const float2* ss = reinterpret_cast<const float2*>(smem + ss_off + (cur << 9));
-    const uint32_t sbase = base + (cur << 14);
-    float p[k_score_tiles][4];
-    float bmax[2] = {k_neg, k_neg};
-    bool has[2] = {true, true};
-    tile_qk_scores(sbase, qa, ss, qsc, lane, p, bmax);
-    tile_softmax_pv_fp8<false, PvSchedule::ldsm4_interleaved>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r,
-                                                              l_r, o_acc, o16, acc_n);
-    cur ^= 1;
+    cur = 0;
+#pragma unroll 1
+    for (int j = 0; j < n_other; ++j) {
+      wait_copies<0>();
+      __syncthreads();
+      if (j + 1 < n_other) stage_tile(other_tile(j + 1), cur ^ 1);
+      commit_copies();
+      const float2* ss = reinterpret_cast<const float2*>(smem + ss_off + (cur << 9));
+      const uint32_t sbase = base + (cur << 14);
+      float p[k_score_tiles][4];
+      float bmax[2] = {k_neg, k_neg};
+      bool has[2] = {true, true};
+      tile_qk_scores(sbase, qa, ss, qsc, lane, p, bmax);
+      if (j < n_interior) {
+        tile_softmax_pv_fp8<false, PvSchedule::ldsm4_interleaved>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau,
+                                                                  m_r, l_r, o_acc, o16, acc_n);
+      } else {
+        const int k_base = other_tile(j) * tile;
+        bmax[0] = bmax[1] = k_neg;
+        has[0] = has[1] = false;
+#pragma unroll
+        for (int nt = 0; nt < k_score_tiles; ++nt) {
+          const int k0 = k_base + key_of(nt * 8 + qd * 2);
+          const int k1 = k_base + key_of(nt * 8 + qd * 2 + 1);
+          const bool keep0 = !(k0 >= pm.tara.source_begin && k0 < pm.tara.source_end);
+          const bool keep1 = !(k1 >= pm.tara.source_begin && k1 < pm.tara.source_end);
+          if (!keep0) { p[nt][0] = k_neg; p[nt][2] = k_neg; }
+          if (!keep1) { p[nt][1] = k_neg; p[nt][3] = k_neg; }
+          if (p[nt][0] > k_masked || p[nt][1] > k_masked) { has[0] = true; bmax[0] = fmaxf(bmax[0], fmaxf(p[nt][0], p[nt][1])); }
+          if (p[nt][2] > k_masked || p[nt][3] > k_masked) { has[1] = true; bmax[1] = fmaxf(bmax[1], fmaxf(p[nt][2], p[nt][3])); }
+        }
+        tile_softmax_pv_fp8<true, PvSchedule::ldsm4_interleaved>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau,
+                                                                 m_r, l_r, o_acc, o16, acc_n);
+      }
+      cur ^= 1;
+    }
+    wait_copies<0>();
   }
-  wait_copies<0>();
 
   if (acc_n > 0) ptx::flush_f16(o16, o_acc);
   tela::kernels::pdl_launch_dependents();
@@ -695,6 +849,108 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
     const int n_blocks = pm.key_count[tile_of_head];
     const std::uint16_t* my_keys = pm.keys + tile_of_head * pm.tiles;
     const std::size_t h_tiles = std::size_t(h) * pm.tiles;
+    const bool tara_on = pm.tara.row_times != nullptr;
+    const int t_first = tara_on ? (pm.tara.source_begin / tile) : 1;
+    const int t_last = tara_on ? ((pm.tara.source_end - 1) / tile) : 0;
+    const int qd = lane & 3;
+
+    if (tara_on) {
+      const int qr0 = q_block * tile + (tid >> 5) * 16 + (lane >> 2);
+      const int qr1 = qr0 + 8;
+      const int oq0 = (qr0 < pm.video_tokens) ? pm.query_permutation[std::size_t(h) * pm.video_tokens + qr0] : -1;
+      const int oq1 = (qr1 < pm.video_tokens) ? pm.query_permutation[std::size_t(h) * pm.video_tokens + qr1] : -1;
+      const float qt[2] = {oq0 >= 0 ? pm.tara.row_times[oq0] : -1.f, oq1 >= 0 ? pm.tara.row_times[oq1] : -1.f};
+      const bool is_tgt[2] = {qt[0] >= 0.f, qt[1] >= 0.f};
+      float m0[2] = {k_neg, k_neg}, l0[2] = {0.f, 0.f};
+      if (t_first <= t_last) {
+        const std::size_t bk = h_tiles + t_first;
+        copy_kv(pm.k + bk * tile_bytes, pm.v_t + bk * tile_bytes, pm.k_scale + bk * tile, 0);
+      }
+      commit_copies();
+      int cur = 0;
+#pragma unroll 1
+      for (int kb = t_first; kb <= t_last; ++kb) {
+        wait_copies<0>();
+        __syncthreads();
+        if (kb + 1 <= t_last) {
+          const std::size_t bk = h_tiles + (kb + 1);
+          copy_kv(pm.k + bk * tile_bytes, pm.v_t + bk * tile_bytes, pm.k_scale + bk * tile, cur ^ 1);
+        }
+        commit_copies();
+        const uint32_t sbase = base + (cur << 14);
+        const float2* ss = reinterpret_cast<const float2*>(smem + ss_off + (cur << 9));
+        float p[k_score_tiles][4], p_bias[k_score_tiles][4];
+        float bmax_dummy[2] = {k_neg, k_neg}, top0[2] = {k_neg, k_neg}, bmax_b[2] = {k_neg, k_neg};
+        bool has_b[2] = {false, false};
+        tile_qk_scores(sbase, qa, ss, qsc, lane, p, bmax_dummy);
+        const int k_base = kb * tile;
+#pragma unroll
+        for (int nt = 0; nt < k_score_tiles; ++nt) {
+          const int k0 = k_base + key_of(nt * 8 + qd * 2);
+          const int k1 = k_base + key_of(nt * 8 + qd * 2 + 1);
+          const bool in0 = (k0 >= pm.tara.source_begin && k0 < pm.tara.source_end);
+          const bool in1 = (k1 >= pm.tara.source_begin && k1 < pm.tara.source_end);
+          const float kt0 = in0 ? pm.tara.row_times[k0] : 0.f;
+          const float kt1 = in1 ? pm.tara.row_times[k1] : 0.f;
+          const float o00 = (in0 && p[nt][0] > k_masked) ? p[nt][0] : k_neg;
+          const float o01 = (in1 && p[nt][1] > k_masked) ? p[nt][1] : k_neg;
+          const float o10 = (in0 && p[nt][2] > k_masked) ? p[nt][2] : k_neg;
+          const float o11 = (in1 && p[nt][3] > k_masked) ? p[nt][3] : k_neg;
+          p[nt][0] = o00; p[nt][1] = o01; p[nt][2] = o10; p[nt][3] = o11;
+          top0[0] = fmaxf(top0[0], fmaxf(o00, o01));
+          top0[1] = fmaxf(top0[1], fmaxf(o10, o11));
+          const float b00 = (o00 > k_masked) ? (o00 - (is_tgt[0] ? spark_tara_penalty_log2(qt[0], kt0, pm.tara) : 0.f)) : k_neg;
+          const float b01 = (o01 > k_masked) ? (o01 - (is_tgt[0] ? spark_tara_penalty_log2(qt[0], kt1, pm.tara) : 0.f)) : k_neg;
+          const float b10 = (o10 > k_masked) ? (o10 - (is_tgt[1] ? spark_tara_penalty_log2(qt[1], kt0, pm.tara) : 0.f)) : k_neg;
+          const float b11 = (o11 > k_masked) ? (o11 - (is_tgt[1] ? spark_tara_penalty_log2(qt[1], kt1, pm.tara) : 0.f)) : k_neg;
+          p_bias[nt][0] = b00; p_bias[nt][1] = b01; p_bias[nt][2] = b10; p_bias[nt][3] = b11;
+          if (b00 > k_masked || b01 > k_masked) { has_b[0] = true; bmax_b[0] = fmaxf(bmax_b[0], fmaxf(b00, b01)); }
+          if (b10 > k_masked || b11 > k_masked) { has_b[1] = true; bmax_b[1] = fmaxf(bmax_b[1], fmaxf(b10, b11)); }
+        }
+        if (pm.tara.redistribute) {
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+            top0[r] = fmaxf(top0[r], __shfl_xor_sync(0xffffffffu, top0[r], 1));
+            top0[r] = fmaxf(top0[r], __shfl_xor_sync(0xffffffffu, top0[r], 2));
+            if (top0[r] > k_masked) {
+              if (top0[r] > m0[r]) { l0[r] *= ptx::ex2(m0[r] - top0[r]); m0[r] = top0[r]; }
+              float acc_l0 = 0.f;
+#pragma unroll
+              for (int nt = 0; nt < k_score_tiles; ++nt) {
+                if (p[nt][2 * r] > k_masked) acc_l0 += ptx::ex2(p[nt][2 * r] - m0[r]);
+                if (p[nt][2 * r + 1] > k_masked) acc_l0 += ptx::ex2(p[nt][2 * r + 1] - m0[r]);
+              }
+              l0[r] += acc_l0;
+            }
+          }
+        }
+        tile_softmax_pv_fp8<true, PvSchedule::ldsm4_interleaved>(p_bias, bmax_b, has_b, sbase + tile_bytes, lane,
+                                                                 pm.pv_tau, m_r, l_r, o_acc, o16, acc_n);
+        cur ^= 1;
+      }
+      wait_copies<0>();
+      __syncthreads();
+      if (acc_n > 0) { ptx::flush_f16(o16, o_acc); acc_n = 0; }
+      if (pm.tara.redistribute) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          if (!is_tgt[r]) continue;
+          float lr_full = l_r[r];
+          lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 1);
+          lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 2);
+          float l0_full = l0[r];
+          l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 1);
+          l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 2);
+          if (lr_full > 0.f && l0_full > 0.f && m0[r] > k_masked) {
+            const float scale = exp2f(pm.tara.mass_log2 + 8.0f) * (l0_full / lr_full);
+            l_r[r] *= scale;
+#pragma unroll
+            for (int nt = 0; nt < out_tiles; ++nt) { o_acc[nt][2 * r] *= scale; o_acc[nt][2 * r + 1] *= scale; }
+            m_r[r] = m0[r];
+          }
+        }
+      }
+    }
 
     if (n_blocks > 0) {
       const std::size_t bk = h_tiles + int(my_keys[0]);
@@ -704,6 +960,7 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
 #pragma unroll 1
     for (int kb = 0; kb < n_blocks; ++kb) {
       const int cur = kb & 1;
+      const int cur_t = int(my_keys[kb]);
       const int nxt_t = (kb + 1 < n_blocks) ? int(my_keys[kb + 1]) : 0;
       wait_copies<0>();
       __syncthreads();
@@ -712,6 +969,31 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
         copy_kv(pm.k + bk * tile_bytes, pm.v_t + bk * tile_bytes, pm.k_scale + bk * tile, cur ^ 1);
       }
       commit_copies();
+      if (tara_on && cur_t >= t_first && cur_t <= t_last) {
+        const int k_base = cur_t * tile;
+        if (k_base >= pm.tara.source_begin && k_base + tile <= pm.tara.source_end) continue;
+        const uint32_t sbase = base + (cur << 14);
+        const float2* ss = reinterpret_cast<const float2*>(smem + ss_off + (cur << 9));
+        float p[k_score_tiles][4];
+        float bmax[2] = {k_neg, k_neg};
+        bool has[2] = {false, false};
+        tile_qk_scores(sbase, qa, ss, qsc, lane, p, bmax);
+        bmax[0] = bmax[1] = k_neg;
+#pragma unroll
+        for (int nt = 0; nt < k_score_tiles; ++nt) {
+          const int k0 = k_base + key_of(nt * 8 + qd * 2);
+          const int k1 = k_base + key_of(nt * 8 + qd * 2 + 1);
+          const bool keep0 = !(k0 >= pm.tara.source_begin && k0 < pm.tara.source_end);
+          const bool keep1 = !(k1 >= pm.tara.source_begin && k1 < pm.tara.source_end);
+          if (!keep0) { p[nt][0] = k_neg; p[nt][2] = k_neg; }
+          if (!keep1) { p[nt][1] = k_neg; p[nt][3] = k_neg; }
+          if (p[nt][0] > k_masked || p[nt][1] > k_masked) { has[0] = true; bmax[0] = fmaxf(bmax[0], fmaxf(p[nt][0], p[nt][1])); }
+          if (p[nt][2] > k_masked || p[nt][3] > k_masked) { has[1] = true; bmax[1] = fmaxf(bmax[1], fmaxf(p[nt][2], p[nt][3])); }
+        }
+        tile_softmax_pv_fp8<true, PvSchedule::ldsm4_interleaved>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r,
+                                                                 l_r, o_acc, o16, acc_n);
+        continue;
+      }
       const uint32_t sbase = base + (cur << 14);
       const float2* ss = reinterpret_cast<const float2*>(smem + ss_off + (cur << 9));
       float p[k_score_tiles][4];
@@ -933,7 +1215,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
       const int ctas8 = div_up(dense_rows, 128) * dims.heads;
       const int ctas4 = div_up(dense_rows, 64) * dims.heads;
       const bool can_two_cta4 = tela::kernels::device_smem_per_sm() >= 2 * (smem4 + 1024);
-      const int sp8 = ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64);
+      const int sp8 = pm.tara.row_times != nullptr ? 1 : ptx::wave_split(ctas8, dims.tiles, sms, 1, max_splits, 64);
       auto wave_eff = [&](int ctas, int mb) {
         const int cap = sms * mb;
         return float(ctas) / float(div_up(ctas, cap) * cap);
@@ -995,18 +1277,24 @@ void run_exact_fp4_from_int8_120a(const Dims&, const std::int32_t*, const std::i
 #endif
 
 void run_exact(const Dims& dims, const std::int32_t* query_permutation, const std::int32_t* order, const Buffers& b,
-               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads) {
+               __nv_bfloat16* out, Path path, cudaStream_t stream, bool v_already_fp8, int out_heads,
+               const TemporalBias& tara) {
   const int eff_out_heads = out_heads > 0 ? out_heads : dims.heads;
+  const TemporalBias active_tara = tara.active() ? tara : TemporalBias{};
   if (path == Path::mma_fp4) {
+    if (active_tara.active()) throw std::runtime_error("spark exact: TARA temporal alignment does not support mma_fp4");
     run_exact_fp4_from_int8_120a(dims, query_permutation, order, b, out, k_default_fp4_pv_mode, stream, v_already_fp8,
                                  eff_out_heads);
     return;
   }
   const bool use_fp8 = (path == Path::mma_fp8) && ptx::device_has_fp8();
+  if (active_tara.active() && !use_fp8) {
+    throw std::runtime_error("spark exact: TARA temporal alignment requires mma_fp8");
+  }
   const ExactParams pm{b.q, b.q_scale, b.k, b.k_scale, b.v_t, b.v_scale, b.keys, b.key_count,
                        b.summary_k, b.summary_scale, b.summary_v, b.unrouted, query_permutation, order,
                        out, nullptr, nullptr, dims.video_tokens, dims.queries, dims.rows, dims.heads, eff_out_heads,
-                       dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau};
+                       dims.tiles, dims.padded, dims.sink_first, 0, 1, k_pv_tau, active_tara};
   if (use_fp8) dispatch<true>(dims, b, pm, v_already_fp8, stream);
   else dispatch<false>(dims, b, pm, false, stream);
 }
