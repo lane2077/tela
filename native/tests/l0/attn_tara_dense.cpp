@@ -1,5 +1,4 @@
 #include "core/check.h"
-#include "core/cuda_raii.h"
 #include "gpu/profile.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
@@ -12,10 +11,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
+
+struct DevBuf {
+  void* ptr = nullptr;
+  explicit DevBuf(std::size_t bytes) { CUDA_CHECK(cudaMalloc(&ptr, std::max<std::size_t>(bytes, 16))); }
+  ~DevBuf() { if (ptr) cudaFree(ptr); }
+  void* data() const { return ptr; }
+  DevBuf(const DevBuf&) = delete;
+  DevBuf& operator=(const DevBuf&) = delete;
+};
 
 using namespace tela;
 
@@ -132,13 +141,13 @@ void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float
       cpu_tara_oracle(h_q, h_k, h_v, h_times, rows, heads, sa, sb, ta, tb, strength, window, falloff, cap, mass,
                       redistribute);
 
-  cuda::DeviceBuffer d_q(n_elems * sizeof(__nv_bfloat16));
-  cuda::DeviceBuffer d_k(n_elems * sizeof(__nv_bfloat16));
-  cuda::DeviceBuffer d_v(n_elems * sizeof(__nv_bfloat16));
-  cuda::DeviceBuffer d_out(n_elems * sizeof(__nv_bfloat16));
-  cuda::DeviceBuffer d_times(rows * sizeof(float));
+  DevBuf d_q(n_elems * sizeof(__nv_bfloat16));
+  DevBuf d_k(n_elems * sizeof(__nv_bfloat16));
+  DevBuf d_v(n_elems * sizeof(__nv_bfloat16));
+  DevBuf d_out(n_elems * sizeof(__nv_bfloat16));
+  DevBuf d_times(rows * sizeof(float));
   const std::size_t ws_bytes = attn::workspace_bytes(path, rows, heads);
-  cuda::DeviceBuffer d_ws(ws_bytes);
+  DevBuf d_ws(ws_bytes);
   CUDA_CHECK(cudaMemcpy(d_q.data(), h_q.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_k.data(), h_k.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_v.data(), h_v.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
@@ -187,7 +196,8 @@ void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float
   std::printf("attn_tara_dense [%s, %s, mass=%.2f]: max rel L2 = %.4e\n", pname,
               redistribute ? "redistribute" : "bias", mass, max_err);
   const double limit = (path == attn::Path::mma_fp8) ? 0.08 : 0.04;
-  check::require(max_err < limit, std::string(pname) + " rel L2 " + std::to_string(max_err) + " >= " + std::to_string(limit));
+  if (!(max_err < limit))
+    throw std::runtime_error(std::string(pname) + " rel L2 " + std::to_string(max_err) + " >= " + std::to_string(limit));
 }
 
 }  // namespace
