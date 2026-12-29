@@ -160,7 +160,8 @@ attn::TemporalBias build_tara_bias(const plan::Settings& attention, const layout
         sp_sb = i + 1;
       }
     }
-    if (attention.spark && !(sp_sa >= ord.sparse_rows && sp_sb > sp_sa && (sp_sb - sp_sa) == (sb - sa))) {
+    if (attention.variant == plan::Variant::spark &&
+        !(sp_sa >= ord.sparse_rows && sp_sb > sp_sa && (sp_sb - sp_sa) == (sb - sa))) {
       throw std::runtime_error("tara: Spark guide segment is not contiguous in sink region");
     }
     if (sp_sa >= ord.sparse_rows && sp_sb > sp_sa && (sp_sb - sp_sa) == (sb - sa)) {
