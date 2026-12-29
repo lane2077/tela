@@ -486,14 +486,13 @@ __device__ __forceinline__ void tara_finish_phase1(const TemporalBias& tb, const
   if (!tb.redistribute) return;
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
-    if (!is_tgt[r] || qs[r] <= 0.f) continue;
     float lr_full = l[r];
     lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 1);
     lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 2);
     float l0_full = l0[r];
     l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 1);
     l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 2);
-    if (lr_full > 0.f && l0_full > 0.f && m0[r] > -1e20f) {
+    if (is_tgt[r] && qs[r] > 0.f && lr_full > 0.f && l0_full > 0.f && m0[r] > -1e20f) {
       const float scale = exp2f(tb.mass_log2 + shift) * (l0_full / lr_full);
       l[r] *= scale;
 #pragma unroll

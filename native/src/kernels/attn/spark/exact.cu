@@ -635,14 +635,13 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
     if (pm.tara.redistribute) {
 #pragma unroll
       for (int r = 0; r < 2; ++r) {
-        if (!is_tgt[r]) continue;
         float lr_full = l_r[r];
         lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 1);
         lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 2);
         float l0_full = l0[r];
         l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 1);
         l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 2);
-        if (lr_full > 0.f && l0_full > 0.f && m0[r] > k_masked) {
+        if (is_tgt[r] && lr_full > 0.f && l0_full > 0.f && m0[r] > k_masked) {
           const float scale = exp2f(pm.tara.mass_log2 + 8.0f) * (l0_full / lr_full);
           l_r[r] *= scale;
 #pragma unroll
@@ -936,14 +935,13 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
       if (pm.tara.redistribute) {
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-          if (!is_tgt[r]) continue;
           float lr_full = l_r[r];
           lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 1);
           lr_full += __shfl_xor_sync(0xffffffffu, lr_full, 2);
           float l0_full = l0[r];
           l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 1);
           l0_full += __shfl_xor_sync(0xffffffffu, l0_full, 2);
-          if (lr_full > 0.f && l0_full > 0.f && m0[r] > k_masked) {
+          if (is_tgt[r] && lr_full > 0.f && l0_full > 0.f && m0[r] > k_masked) {
             const float scale = exp2f(pm.tara.mass_log2 + 8.0f) * (l0_full / lr_full);
             l_r[r] *= scale;
 #pragma unroll

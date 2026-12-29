@@ -149,6 +149,7 @@ __global__ void __launch_bounds__(k_tma_threads, 2)
         acc_n = 0;
       }
       tara_finish_phase1(p.tara, is_tgt, qs, PvFp8::shift, m0, l0, m, l, o);
+      __syncthreads();
 
       // Phase 2: all remaining non-motion tiles (interior fast path + up to 2 boundary tiles)
       const int n_before = t_first;
