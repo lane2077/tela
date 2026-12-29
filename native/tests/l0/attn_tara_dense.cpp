@@ -117,14 +117,21 @@ std::vector<double> cpu_tara_oracle(const std::vector<__nv_bfloat16>& q, const s
   return out;
 }
 
-void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float mass, bool permute_order) {
-  // Deliberately unaligned boundaries (not multiples of 64) to exercise both interior and boundary tiles.
-  constexpr int rows = 300, heads = 4;
-  constexpr int sa = 37, sb = 149;
-  constexpr int ta = 183, tb = 295;
+void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float mass, bool permute_order,
+              bool uniform_fastpath = false) {
+  // Mixed mode: unaligned boundaries (14 rows/frame) testing boundary & mixed-timestamp tiles.
+  // Uniform fastpath mode: 128 rows/frame (2 full 64-key tiles per frame) with large temporal
+  // gaps (0..1.5s, cap=10) so interior tiles hit kt0 == kt1 uniform-timestamp fast path, PV-skip,
+  // and low-topb l0 accumulation.
+  const int rows = uniform_fastpath ? 1024 : 300;
+  constexpr int heads = 4;
+  const int sa = uniform_fastpath ? 64 : 37;
+  const int sb = uniform_fastpath ? 576 : 149;
+  const int ta = uniform_fastpath ? 640 : 183;
+  const int tb = uniform_fastpath ? 1024 : 295;
   constexpr float strength = 2.0f, window = 0.2f, falloff = 0.25f, cap = 10.0f;
 
-  std::mt19937 rng(42);
+  std::mt19937 rng(uniform_fastpath ? 1337 : 42);
   std::normal_distribution<float> dist(0.f, 0.7f);
   const std::size_t n_elems = std::size_t(rows) * heads * attn::head_dim;
   std::vector<__nv_bfloat16> h_q(n_elems), h_k(n_elems), h_v(n_elems);
@@ -134,8 +141,14 @@ void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float
     h_v[i] = __float2bfloat16(dist(rng));
   }
   std::vector<float> h_times(rows, 0.f);
-  for (int i = sa; i < sb; ++i) h_times[i] = float((i - sa) / 14) * 0.2f;
-  for (int i = ta; i < tb; ++i) h_times[i] = float((i - ta) / 14) * 0.2f;
+  if (uniform_fastpath) {
+    // 4 source frames x 128 rows/frame at 0.0, 0.5, 1.0, 1.5s; 3 target frames x 128 rows/frame at 0.0, 0.75, 1.5s.
+    for (int i = sa; i < sb; ++i) h_times[i] = float((i - sa) / 128) * 0.5f;
+    for (int i = ta; i < tb; ++i) h_times[i] = float((i - ta) / 128) * 0.75f;
+  } else {
+    for (int i = sa; i < sb; ++i) h_times[i] = float((i - sa) / 14) * 0.2f;
+    for (int i = ta; i < tb; ++i) h_times[i] = float((i - ta) / 14) * 0.2f;
+  }
 
   // Oracle operates in logical layout space [0..rows).
   const auto oracle =
@@ -225,8 +238,9 @@ void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float
     max_err = std::max(max_err, rel_l2(oracle, h_out, rows, heads, h));
   }
   const char* pname = path == attn::Path::mma_fp8 ? "mma_fp8" : "mma_int8_f16";
-  std::printf("attn_tara_dense [%s, %s, mass=%.2f, perm=%d]: max rel L2 = %.4e\n", pname,
-              redistribute ? "redistribute" : "bias", mass, permute_order ? 1 : 0, max_err);
+  std::printf("attn_tara_dense [%s, %s, %s, mass=%.2f, perm=%d]: max rel L2 = %.4e\n", pname,
+              uniform_fastpath ? "uniform128" : "mixed14", redistribute ? "redistribute" : "bias", mass,
+              permute_order ? 1 : 0, max_err);
   const double limit = (path == attn::Path::mma_fp8) ? 0.08 : 0.04;
   if (!(max_err < limit))
     throw std::runtime_error(std::string(pname) + " rel L2 " + std::to_string(max_err) + " >= " + std::to_string(limit));
@@ -237,14 +251,16 @@ void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float
 int main() {
   try {
     const gpu::Facts facts = gpu::read(0);
-    for (bool perm : {false, true}) {
-      run_case(facts, attn::Path::mma_int8_f16, true, 0.8f, perm);
-      run_case(facts, attn::Path::mma_int8_f16, true, 1.0f, perm);
-      run_case(facts, attn::Path::mma_int8_f16, false, 1.0f, perm);
-      if (gpu::supported(attn::Path::mma_fp8, facts)) {
-        run_case(facts, attn::Path::mma_fp8, true, 0.8f, perm);
-        run_case(facts, attn::Path::mma_fp8, true, 1.0f, perm);
-        run_case(facts, attn::Path::mma_fp8, false, 1.0f, perm);
+    for (bool uniform : {false, true}) {
+      for (bool perm : {false, true}) {
+        run_case(facts, attn::Path::mma_int8_f16, true, 0.8f, perm, uniform);
+        run_case(facts, attn::Path::mma_int8_f16, true, 1.0f, perm, uniform);
+        run_case(facts, attn::Path::mma_int8_f16, false, 1.0f, perm, uniform);
+        if (gpu::supported(attn::Path::mma_fp8, facts)) {
+          run_case(facts, attn::Path::mma_fp8, true, 0.8f, perm, uniform);
+          run_case(facts, attn::Path::mma_fp8, true, 1.0f, perm, uniform);
+          run_case(facts, attn::Path::mma_fp8, false, 1.0f, perm, uniform);
+        }
       }
     }
     return 0;

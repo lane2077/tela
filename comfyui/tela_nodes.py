@@ -357,9 +357,9 @@ class TelaRefs:
                 "prompt_only": ("BOOLEAN", {"default": False}),
                 "window": ("STRING", {"default": ""}),
                 "video_path": ("STRING", {"default": ""}),
-                "video_size": ("STRING", {"default": ""}),
                 "audio": ("AUDIO",),
                 "refmod": ("STRING", {"default": ""}),
+                "video_size": ("STRING", {"default": ""}),
             },
         }
 
@@ -450,6 +450,9 @@ class TelaAdvancedOptions:
                 ),
                 "ref_tokens": (["", "full", "codec", "pcrg"], {"default": ""}),
                 "ref_cache": (["", "auto", "off", "dna"], {"default": ""}),
+                "latent_upscaler": ("STRING", {"default": ""}),
+                "controlnet": ("STRING", {"default": ""}),
+                "extra_options": ("STRING", {"multiline": True, "default": ""}),
                 "ref_cache_vram": (["", "on", "off"], {"default": ""}),
                 "ref_fps": ("STRING", {"default": ""}),
                 "tara": (["", "off", "redistribute", "bias"], {"default": ""}),
@@ -459,9 +462,6 @@ class TelaAdvancedOptions:
                 "tara_cap": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 50.0, "step": 0.5}),
                 "tara_mass": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 4.0, "step": 0.05}),
                 "tara_video_index": ("INT", {"default": 0, "min": 0, "max": 16}),
-                "latent_upscaler": ("STRING", {"default": ""}),
-                "controlnet": ("STRING", {"default": ""}),
-                "extra_options": ("STRING", {"multiline": True, "default": ""}),
             },
         }
 

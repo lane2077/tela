@@ -48,6 +48,55 @@ bool is_latent_output_ext(const fs::path& path) {
   return !path.empty() && ascii_lower(parse::utf8_from_path(path.extension())) == ".safetensors";
 }
 
+struct RefFpsConfig {
+  double target_fps = 24.0;
+  bool native = false;
+};
+
+RefFpsConfig parse_ref_fps_opt(std::span<const std::string> opts, bool is_upscaler) {
+  RefFpsConfig cfg{is_upscaler ? 0.0 : 24.0, false};
+  const std::string rf = ascii_lower(find_option_value(opts, "ref-fps"));
+  if (rf.empty()) return cfg;
+  if (rf == "native" || rf == "0" || rf == "off") {
+    cfg.target_fps = 0.0;
+    cfg.native = true;
+    return cfg;
+  }
+  double parsed_fps = 0.0;
+  try {
+    std::size_t pos = 0;
+    parsed_fps = std::stod(rf, &pos);
+    if (pos != rf.size() || !(std::isfinite(parsed_fps) && parsed_fps >= 0.0))
+      throw std::runtime_error("invalid ref-fps '" + rf + "' (expected native, 0, or positive fps)");
+  } catch (const std::runtime_error&) {
+    throw;
+  } catch (...) {
+    throw std::runtime_error("invalid ref-fps '" + rf + "' (expected native, 0, or positive fps)");
+  }
+  cfg.target_fps = parsed_fps;
+  cfg.native = (cfg.target_fps == 0.0);
+  return cfg;
+}
+
+void apply_native_ref_fps_guard(std::vector<engine::Clip>& clips, std::size_t audio_ref_count,
+                                std::span<const std::string> opts, bool is_upscaler, bool native) {
+  if (!native || is_upscaler) return;
+  const std::string audio_opt = ascii_lower(find_option_value(opts, "audio"));
+  const bool audio_enabled = audio_opt != "none";
+  bool non24_clip = false;
+  bool clip_has_audio = false;
+  for (const auto& c : clips) {
+    if (std::abs(c.fps - 24.0) > 1e-3) non24_clip = true;
+    if (!c.audio.empty()) clip_has_audio = true;
+  }
+  if (non24_clip && (audio_ref_count > 0 || (audio_enabled && clip_has_audio))) {
+    throw std::runtime_error(
+        "ref-fps=native cannot be combined with non-24fps audio (time-stretch mismatch); use audio=none or 24fps "
+        "input");
+  }
+  for (auto& c : clips) c.fps = 24.0;
+}
+
 void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
                          const fs::path& dst, std::string_view metadata_json = {}) {
   if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
@@ -599,7 +648,8 @@ void run_clips(const RenderCli& cli) {
   if (is_image_out && est_frames > 1)
     throw std::runtime_error("image output " + parse::utf8_from_path(cli.output) + " requires --frames 1");
   const int max_clip_frames = cli.spec.frames > 0 ? cli.spec.frames + 32 : 0;
-  const double clip_target_fps = is_upscaler ? 0.0 : 24.0;
+  const RefFpsConfig ref_fps_cfg = parse_ref_fps_opt(cli.spec.options, is_upscaler);
+  const double clip_target_fps = ref_fps_cfg.target_fps;
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
@@ -722,6 +772,8 @@ void run_clips(const RenderCli& cli) {
           });
         }
       }
+      apply_native_ref_fps_guard(run_clips_vec, init.audio_views.size(), cli.spec.options, is_upscaler,
+                                 ref_fps_cfg.native);
       const std::vector<tela_video> guide_views =
           is_batch ? make_guide_views(run_clips_vec, {}) : make_guide_views(run_clips_vec, cli.refs.guides);
       const output_name::Fields pre_fields = make_fields(
@@ -923,7 +975,12 @@ void run_shots(const RenderCli& cli) {
       cli.spec, cli.refs, shots, shot_fps, {}, {}, nullptr, {},
       [&](const ShotRenderContext& ctx) -> ShotRenderOutput {
         engine.set(ctx.spec.options);
-        const LoadedRefs media = load_refs(ctx.eff_refs, ctx.spec.frames <= 0 ? 0 : ctx.spec.frames + 32);
+        const RefFpsConfig shot_rf = parse_ref_fps_opt(ctx.spec.options, false);
+        LoadedRefs media = load_refs(ctx.eff_refs, ctx.spec.frames <= 0 ? 0 : ctx.spec.frames + 32, shot_rf.target_fps);
+        apply_native_ref_fps_guard(media.clips, media.audio_views.size(), ctx.spec.options, false, shot_rf.native);
+        if (shot_rf.native) {
+          for (auto& g : media.guide_views) g.fps = 24.0;
+        }
         const tela_inputs inputs =
             build_inputs(media.guide_views, media.sheet_views, media.audio_views, ctx.spec.prompt, ctx.spec.width,
                          ctx.spec.height, ctx.spec.frames, ctx.spec.seed, ctx.spec.prompt_neg, ctx.spec.cfg);

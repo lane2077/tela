@@ -276,7 +276,21 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   }
   media = load_render_refs(eager_refs, job.frames, ref_fps);
   if (ref_fps_native && !standalone_http_upscale) {
-    // Keep 1:1 native frames (e.g. 30 fps jobs without frame dropping) and tag 24 fps for the H3 engine.
+    const std::string audio_opt = parse::ascii_lower(find_option_value(job.options, "audio"));
+    const bool audio_enabled = audio_opt != "none";
+    bool non24_clip = false;
+    bool clip_has_audio = false;
+    for (const auto& c : media.clips) {
+      if (std::abs(c.fps - 24.0) > 1e-3) non24_clip = true;
+      if (!c.audio.empty()) clip_has_audio = true;
+    }
+    if (non24_clip && (!media.sounds.empty() || (audio_enabled && clip_has_audio))) {
+      throw BadRequest(
+          "ref-fps=native cannot be combined with non-24fps audio (time-stretch mismatch); use audio=none or 24fps "
+          "input",
+          "ref-fps");
+    }
+    // Keep 1:1 native frames (e.g. 30 fps silent motion jobs without frame dropping) and tag 24 fps for the H3 engine.
     for (auto& c : media.clips) c.fps = 24.0;
     for (auto& g : media.guide_views) g.fps = 24.0;
   }
