@@ -179,6 +179,14 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .tara_source_begin = b.tara.source_begin,
       .tara_source_end = b.tara.source_end,
       .tara_redistribute = b.tara.redistribute,
+      .reuse_pool_ptr =
+          (model.plan.cache && model.plan.cache->is_device_resident())
+              ? reinterpret_cast<std::uintptr_t>(model.plan.cache->device_base())
+              : 0,
+      .reuse_slot_bytes =
+          (model.plan.cache && model.plan.cache->is_device_resident()) ? model.plan.cache->slot_stride_bytes() : 0,
+      .reuse_active_rows =
+          (model.plan.cache && model.plan.cache->is_device_resident()) ? plan::reusable_begin(layout.plan) : 0,
       .ref_branch_scratch_ptr = reinterpret_cast<std::uintptr_t>(b.ref_branch_scratch),
       .step_curve_ptr = reinterpret_cast<std::uintptr_t>(b.step_curve),
       .step_ranges_ptr = reinterpret_cast<std::uintptr_t>(b.step_ranges),
@@ -237,10 +245,12 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (controlnet::is_on(request, sigma)) return {false, k_off_controlnet};
 
   const layout::Layout& layout = request.layout;
-  if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
-       plan::ref_cache_active(attention, layout.plan)) &&
-      plan::reusable_begin(layout.plan) < layout.rows) {
-    return {false, k_off_reuse_cache};
+  const bool has_reusable = plan::reusable_begin(layout.plan) < layout.rows;
+  const bool ref_active = plan::ref_cache_active(attention, layout.plan);
+  if (has_reusable && ((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) || ref_active)) {
+    const bool vram_load_step = ref_active && !plan::ref_cache_is_full_step(attention, step, steps) &&
+                                model.plan.cache && model.plan.cache->is_device_resident();
+    if (!vram_load_step) return {false, k_off_reuse_cache};
   }
 
   const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout.plan};

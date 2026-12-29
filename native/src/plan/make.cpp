@@ -80,10 +80,10 @@ int cached_reuse_blocks(const ReuseCache* cache, int reusable, int max_blocks) {
   if (!cache || reusable <= 0 || cache->heads() <= 0 || cache->head_dim() <= 0 || cache->hidden() <= 0 ||
       max_blocks <= 0)
     return 0;
-  const std::size_t host = cache->host_bytes(),
+  const std::size_t cap = cache->capacity_bytes(),
                     b_bytes = ReuseCache::boundary_bytes(reusable, cache->hidden()),
                     s_bytes = ReuseCache::slot_bytes(reusable, cache->heads(), cache->head_dim());
-  return (host >= b_bytes && s_bytes > 0) ? std::min(max_blocks, int((host - b_bytes) / s_bytes)) : 0;
+  return (cap >= b_bytes && s_bytes > 0) ? std::min(max_blocks, int((cap - b_bytes) / s_bytes)) : 0;
 }
 
 bool parse_on_off(std::string_view key, std::string_view value) {
@@ -229,10 +229,12 @@ std::string ref_cache_mode_label(const Settings& settings) {
 
 void record_ref_cache_perf(const Settings& settings, const plan::Layout& layout, int steps,
                            const Resources& resources) {
-  if (!ref_cache_active(settings, layout) || !resources.cache || resources.cache->host_bytes() == 0) return;
+  if (!ref_cache_active(settings, layout) || !resources.cache || resources.cache->capacity_bytes() == 0) return;
   const int reusable = layout.rows - reusable_begin(layout);
   const int ref_pct = int(std::lround(100.0 * double(reusable) / std::max(1, layout.rows)));
-  perf::state().set_field("ref_cache", std::format("ON(steps={},ref={}%)", ref_cache_steps_label(settings, steps), ref_pct));
+  perf::state().set_field("ref_cache", std::format("ON({},steps={},ref={}%)",
+                                                   resources.cache->is_device_resident() ? "vram" : "host",
+                                                   ref_cache_steps_label(settings, steps), ref_pct));
 }
 
 int reuse_max_blocks(const Settings& settings, int blocks) {

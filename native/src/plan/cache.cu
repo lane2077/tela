@@ -90,6 +90,8 @@ ReuseCache::~ReuseCache() { release(); }
 void ReuseCache::release() noexcept {
   gpu::drain_teardown(copy_);
   pinned_.reset();
+  dev_pool_.release();
+  device_resident_ = false;
   blocks_ = 0;
   heads_ = 0;
   head_dim_ = 0;
@@ -126,6 +128,36 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim,
   h_bytes_ = std::size_t(reusable_rows) * std::size_t(hidden) * sizeof(__nv_bfloat16);
   const std::size_t b_bytes = boundary_bytes(reusable_rows, hidden);
   std::size_t need = std::size_t(blocks) * slot_bytes_ + b_bytes;
+
+  constexpr std::size_t k_vram_headroom = std::size_t(8) << 30;
+  std::size_t vram_free = 0, vram_total = 0;
+  const bool have_vram_info = cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess;
+  if (dev_pool_.capacity() >= need || (have_vram_info && vram_free > need + k_vram_headroom)) {
+    const bool grew = dev_pool_.capacity() < need;
+    if (grew) {
+      if (compute) gpu::sync_setup(compute);
+      gpu::sync_setup(copy_);
+      dev_pool_.try_resize(need);
+    }
+    if (dev_pool_.capacity() >= need) {
+      if (pinned_) pinned_.reset();
+      if (!device_resident_ || grew) {
+        log("reuse_cache", std::format("vram_resident blocks={} gib={:.2f} free_gib={:.2f}", blocks,
+                                       double(need) / (1024.0 * 1024.0 * 1024.0),
+                                       double(vram_free) / (1024.0 * 1024.0 * 1024.0)));
+      }
+      device_resident_ = true;
+      blocks_ = blocks;
+      heads_ = heads;
+      head_dim_ = head_dim;
+      hidden_ = hidden;
+      slot_ = static_cast<std::byte*>(ring_device);
+      return;
+    }
+  }
+  device_resident_ = false;
+  dev_pool_.release();
+
   const std::size_t cap = host_pin_budget_bytes(pinned_ ? pinned_->size() : 0);
   bool capped = false;
   if (need > cap) {
@@ -160,11 +192,13 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim,
 __nv_bfloat16* ReuseCache::acquire_store(int block, cudaStream_t compute) {
   if (block < 0 || block >= blocks_)
     throw std::out_of_range("reuse cache: store block " + std::to_string(block) + " out of range");
+  if (device_resident_) return reinterpret_cast<__nv_bfloat16*>(dev_slot(block));
   done_.wait_on(compute);
   return reinterpret_cast<__nv_bfloat16*>(slot_);
 }
 
 void ReuseCache::commit_store(int block, cudaStream_t compute) {
+  if (device_resident_) return;
   ready_.record(compute);
   ready_.wait_on(copy_);
   CUDA_CHECK(cudaMemcpyAsync(host_slot(block), slot_, copy_bytes_, cudaMemcpyDeviceToHost, copy_));
@@ -173,11 +207,19 @@ void ReuseCache::commit_store(int block, cudaStream_t compute) {
 
 void ReuseCache::store_boundary(const __nv_bfloat16* h_tail, cudaStream_t compute) {
   if (h_bytes_ == 0 || !h_tail) return;
+  if (device_resident_) {
+    CUDA_CHECK(cudaMemcpyAsync(dev_h(), h_tail, h_bytes_, cudaMemcpyDeviceToDevice, compute));
+    return;
+  }
   CUDA_CHECK(cudaMemcpyAsync(host_h(), h_tail, h_bytes_, cudaMemcpyDeviceToHost, compute));
 }
 
 void ReuseCache::load_boundary(__nv_bfloat16* h_tail, cudaStream_t compute) {
   if (h_bytes_ == 0 || !h_tail) return;
+  if (device_resident_) {
+    CUDA_CHECK(cudaMemcpyAsync(h_tail, dev_h(), h_bytes_, cudaMemcpyDeviceToDevice, compute));
+    return;
+  }
   CUDA_CHECK(cudaMemcpyAsync(h_tail, host_h(), h_bytes_, cudaMemcpyHostToDevice, compute));
 }
 
@@ -187,7 +229,7 @@ void ReuseCache::issue_prefetch(int block) {
 }
 
 void ReuseCache::begin_load_step(cudaStream_t compute) {
-  if (blocks_ <= 0) return;
+  if (blocks_ <= 0 || device_resident_) return;
   step_sync_.record(compute);
   step_sync_.wait_on(copy_);
   issue_prefetch(0);
@@ -196,11 +238,13 @@ void ReuseCache::begin_load_step(cudaStream_t compute) {
 const __nv_bfloat16* ReuseCache::acquire_load(int block, cudaStream_t compute) {
   if (block < 0 || block >= blocks_)
     throw std::out_of_range("reuse cache: load block " + std::to_string(block) + " out of range");
+  if (device_resident_) return reinterpret_cast<const __nv_bfloat16*>(dev_slot(block));
   done_.wait_on(compute);
   return reinterpret_cast<const __nv_bfloat16*>(slot_);
 }
 
 void ReuseCache::release_load(int block, cudaStream_t compute, bool prefetch_next) {
+  if (device_resident_) return;
   ready_.record(compute);
   if (prefetch_next && block + 1 < blocks_) {
     ready_.wait_on(copy_);

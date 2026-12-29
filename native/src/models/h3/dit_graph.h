@@ -64,6 +64,9 @@ struct GraphKey {
   int tara_source_begin = 0;
   int tara_source_end = 0;
   bool tara_redistribute = false;
+  std::uintptr_t reuse_pool_ptr = 0;
+  std::size_t reuse_slot_bytes = 0;
+  int reuse_active_rows = 0;
   std::uintptr_t ref_branch_scratch_ptr = 0;
   std::uintptr_t step_curve_ptr = 0;
   std::uintptr_t step_ranges_ptr = 0;

@@ -43,6 +43,10 @@ class ReuseCache {
   void release_load(int block, cudaStream_t compute, bool prefetch_next = true);
 
   std::size_t host_bytes() const { return pinned_ ? pinned_->size() : 0; }
+  std::size_t capacity_bytes() const { return device_resident_ ? dev_pool_.capacity() : host_bytes(); }
+  bool is_device_resident() const noexcept { return device_resident_; }
+  const void* device_base() const noexcept { return device_resident_ ? dev_pool_.data() : nullptr; }
+  std::size_t slot_stride_bytes() const noexcept { return slot_bytes_; }
   cudaStream_t copy_stream() const { return copy_.get(); }
   std::size_t copy_bytes() const { return copy_bytes_; }
   int heads() const noexcept { return heads_; }
@@ -51,6 +55,8 @@ class ReuseCache {
 
  private:
   std::unique_ptr<Pinned> pinned_;
+  Arena dev_pool_;
+  bool device_resident_ = false;
   gpu::Stream copy_;
   gpu::Event ready_;
   gpu::Event done_;
@@ -64,6 +70,12 @@ class ReuseCache {
 
   std::byte* host_slot(int block) const { return pinned_->data() + std::size_t(block) * slot_bytes_; }
   std::byte* host_h() const { return pinned_->data() + std::size_t(blocks_) * slot_bytes_; }
+  std::byte* dev_slot(int block) const {
+    return static_cast<std::byte*>(dev_pool_.data()) + std::size_t(block) * slot_bytes_;
+  }
+  std::byte* dev_h() const {
+    return static_cast<std::byte*>(dev_pool_.data()) + std::size_t(blocks_) * slot_bytes_;
+  }
   void issue_prefetch(int block);
 };
 
