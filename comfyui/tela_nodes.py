@@ -357,6 +357,7 @@ class TelaRefs:
                 "prompt_only": ("BOOLEAN", {"default": False}),
                 "window": ("STRING", {"default": ""}),
                 "video_path": ("STRING", {"default": ""}),
+                "video_size": ("STRING", {"default": ""}),
                 "audio": ("AUDIO",),
                 "refmod": ("STRING", {"default": ""}),
             },
@@ -375,6 +376,7 @@ class TelaRefs:
         prompt_only=False,
         window="",
         video_path="",
+        video_size="",
         audio=None,
         refmod="",
     ):
@@ -398,6 +400,8 @@ class TelaRefs:
                 out["refs"].append(item)
         if video_path.strip():
             item = {"data": _file_to_data_uri(video_path, "video/mp4")}
+            if video_size.strip():
+                item["size"] = video_size.strip()
             if prompt_only:
                 item["prompt_only"] = True
             if window.strip():
@@ -446,6 +450,13 @@ class TelaAdvancedOptions:
                 ),
                 "ref_tokens": (["", "full", "codec", "pcrg"], {"default": ""}),
                 "ref_cache": (["", "auto", "off", "dna"], {"default": ""}),
+                "tara": (["", "off", "redistribute", "bias"], {"default": ""}),
+                "tara_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 20.0, "step": 0.1}),
+                "tara_window": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 5.0, "step": 0.05}),
+                "tara_falloff": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 5.0, "step": 0.05}),
+                "tara_cap": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 50.0, "step": 0.5}),
+                "tara_mass": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 4.0, "step": 0.05}),
+                "tara_video_index": ("INT", {"default": 0, "min": 0, "max": 16}),
                 "latent_upscaler": ("STRING", {"default": ""}),
                 "controlnet": ("STRING", {"default": ""}),
                 "extra_options": ("STRING", {"multiline": True, "default": ""}),
@@ -468,6 +479,13 @@ class TelaAdvancedOptions:
         step_cache="",
         ref_tokens="",
         ref_cache="",
+        tara="",
+        tara_strength=0.0,
+        tara_window=-1.0,
+        tara_falloff=0.0,
+        tara_cap=-1.0,
+        tara_mass=0.0,
+        tara_video_index=0,
         latent_upscaler="",
         controlnet="",
         extra_options="",
@@ -481,6 +499,7 @@ class TelaAdvancedOptions:
             ("step-cache", step_cache),
             ("ref-tokens", ref_tokens),
             ("ref-cache", ref_cache),
+            ("tara", tara),
             ("latent-upscaler", latent_upscaler),
             ("controlnet", controlnet),
         ):
@@ -490,6 +509,18 @@ class TelaAdvancedOptions:
             opts["spark-topk"] = float(spark_topk)
         if spark_warmup >= 0.0:
             opts["spark-warmup"] = float(spark_warmup)
+        if tara_strength > 0.0:
+            opts["tara-strength"] = float(tara_strength)
+        if tara_window >= 0.0:
+            opts["tara-window"] = float(tara_window)
+        if tara_falloff > 0.0:
+            opts["tara-falloff"] = float(tara_falloff)
+        if tara_cap >= 0.0:
+            opts["tara-cap"] = float(tara_cap)
+        if tara_mass > 0.0:
+            opts["tara-mass"] = float(tara_mass)
+        if tara_video_index > 0:
+            opts["tara-video-index"] = int(tara_video_index)
         extras = [ln.strip() for ln in extra_options.splitlines() if ln.strip()]
         if extras:
             opts["extra_options"] = extras
