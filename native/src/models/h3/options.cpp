@@ -718,6 +718,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"reuse-blocks", K::integer, H::allow},
       {"reuse-anchor", K::integer, H::allow},
       {"ref-cache", K::text, H::allow},
+      {"ref-cache-vram", K::flag, H::allow},
+      {"ref-fps", K::text, H::allow},
       {"tara", K::text, H::allow},
       {"tara-strength", K::number, H::allow},
       {"tara-window", K::number, H::allow},

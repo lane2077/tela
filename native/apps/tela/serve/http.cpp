@@ -237,7 +237,25 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
       pre_spec && pre_spec->supports_streaming_source && !is_image_out && has_single_video_guide;
   RefBundle eager_refs = refs;
   if (pre_stream_source) eager_refs.guides.clear();
-  const double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
+  double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
+  if (const std::string rf = parse::ascii_lower(find_option_value(job.options, "ref-fps")); !rf.empty()) {
+    if (rf == "native" || rf == "0" || rf == "off") {
+      ref_fps = 0.0;
+    } else {
+      double parsed_fps = 0.0;
+      try {
+        std::size_t pos = 0;
+        parsed_fps = std::stod(rf, &pos);
+        if (pos != rf.size() || !(std::isfinite(parsed_fps) && parsed_fps >= 0.0))
+          throw BadRequest("invalid ref-fps '" + rf + "' (expected native, 0, or positive fps)", "ref-fps");
+      } catch (const BadRequest&) {
+        throw;
+      } catch (...) {
+        throw BadRequest("invalid ref-fps '" + rf + "' (expected native, 0, or positive fps)", "ref-fps");
+      }
+      ref_fps = parsed_fps;
+    }
+  }
   const std::size_t est_ref_bytes = estimate_refs_host_bytes(eager_refs, job.frames, ref_fps);
   admission::Ledger::Grant ref_grant;
   LoadedRefs media;

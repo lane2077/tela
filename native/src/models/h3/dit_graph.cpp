@@ -180,6 +180,11 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .tara_target_end = b.tara.target_end,
       .tara_source_begin = b.tara.source_begin,
       .tara_source_end = b.tara.source_end,
+      .tara_strength_log2 = b.tara.strength_log2,
+      .tara_window = b.tara.window,
+      .tara_inv_falloff = b.tara.inv_falloff,
+      .tara_cap_log2 = b.tara.cap_log2,
+      .tara_mass_log2 = b.tara.mass_log2,
       .tara_redistribute = b.tara.redistribute,
       .reuse_pool_ptr =
           (model.plan.cache && model.plan.cache->is_device_resident())

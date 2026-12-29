@@ -111,34 +111,37 @@ attn::TemporalBias build_tara_bias(const plan::Settings& attention, const layout
       }
     }
   }
-  if (tb <= ta || sb <= sa || t_frames <= 0 || s_frames <= 0) return {};
+  if (tb <= ta || sb <= sa || t_frames <= 0 || s_frames <= 0) {
+    throw std::runtime_error("tara: requested motion video index " + std::to_string(attention.tara_video_index) +
+                             " not found in layout (found " + std::to_string(video_idx) + " video refs)");
+  }
   if (s_frames < t_frames) {
     const int rows_per_t = (tb - ta) / t_frames;
     tb = ta + s_frames * rows_per_t;
   }
-  const int eng_ta = lay.engine_row[std::size_t(ta)];
-  const int eng_tb = eng_ta + (tb - ta);
-  const int eng_sa = lay.engine_row[std::size_t(sa)];
-  const int eng_sb = eng_sa + (sb - sa);
-  const double t_origin = lay.positions[std::size_t(eng_ta) * 3 + 0];
-  const double s_origin = lay.positions[std::size_t(eng_sa) * 3 + 0];
+  // Dense attention kernels index rows in logical layout space and map through
+  // plan.order[r] = lay.engine_row[r] during Q/K/V prepare and output store.
+  // Positions live in engine_row space, so read lay.positions[lay.engine_row[r] * 3]
+  // and store row_times at logical index r.
+  const double t_origin = lay.positions[std::size_t(lay.engine_row[std::size_t(ta)]) * 3 + 0];
+  const double s_origin = lay.positions[std::size_t(lay.engine_row[std::size_t(sa)]) * 3 + 0];
   std::vector<float> times(std::size_t(lay.rows), -1.f);
   for (int r = sa; r < sb; ++r) {
     const int e = lay.engine_row[std::size_t(r)];
-    times[std::size_t(e)] = float((lay.positions[std::size_t(e) * 3 + 0] - s_origin) / 40.0);
+    times[std::size_t(r)] = float((lay.positions[std::size_t(e) * 3 + 0] - s_origin) / 40.0);
   }
   for (int r = ta; r < tb; ++r) {
     const int e = lay.engine_row[std::size_t(r)];
-    times[std::size_t(e)] = float((lay.positions[std::size_t(e) * 3 + 0] - t_origin) / 40.0);
+    times[std::size_t(r)] = float((lay.positions[std::size_t(e) * 3 + 0] - t_origin) / 40.0);
   }
   upload(dev_times, times, stream);
   constexpr float k_log2e = 1.4426950408889634f;
   attn::TemporalBias bias{};
   bias.row_times = dev_times;
-  bias.target_begin = eng_ta;
-  bias.target_end = eng_tb;
-  bias.source_begin = eng_sa;
-  bias.source_end = eng_sb;
+  bias.target_begin = ta;
+  bias.target_end = tb;
+  bias.source_begin = sa;
+  bias.source_end = sb;
   bias.strength_log2 = attention.tara_strength * k_log2e;
   bias.window = attention.tara_window;
   bias.inv_falloff = 1.f / attention.tara_falloff;
@@ -151,11 +154,14 @@ attn::TemporalBias build_tara_bias(const plan::Settings& attention, const layout
     int sp_sa = -1, sp_sb = -1;
     for (int i = 0; i < lay.rows; ++i) {
       const int seg_r = ord.rows[std::size_t(i)];
-      stimes[std::size_t(i)] = times[std::size_t(lay.engine_row[std::size_t(seg_r)])];
+      stimes[std::size_t(i)] = times[std::size_t(seg_r)];
       if (seg_r >= sa && seg_r < sb) {
         if (sp_sa < 0) sp_sa = i;
         sp_sb = i + 1;
       }
+    }
+    if (attention.spark && !(sp_sa >= ord.sparse_rows && sp_sb > sp_sa && (sp_sb - sp_sa) == (sb - sa))) {
+      throw std::runtime_error("tara: Spark guide segment is not contiguous in sink region");
     }
     if (sp_sa >= ord.sparse_rows && sp_sb > sp_sa && (sp_sb - sp_sa) == (sb - sa)) {
       upload(dev_spark_times, stimes, stream);
@@ -169,8 +175,8 @@ attn::TemporalBias build_tara_bias(const plan::Settings& attention, const layout
     }
   }
   log("tara", std::string(bias.redistribute ? "redistribute" : "bias") +
-                  " src=[" + std::to_string(eng_sa) + "," + std::to_string(eng_sb) + ") tgt=[" +
-                  std::to_string(eng_ta) + "," + std::to_string(eng_tb) + ") strength=" +
+                  " src=[" + std::to_string(sa) + "," + std::to_string(sb) + ") tgt=[" +
+                  std::to_string(ta) + "," + std::to_string(tb) + ") strength=" +
                   std::to_string(attention.tara_strength) +
                   " window=" + std::to_string(attention.tara_window) +
                   " falloff=" + std::to_string(attention.tara_falloff) +

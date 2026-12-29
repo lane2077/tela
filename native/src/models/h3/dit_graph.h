@@ -63,6 +63,11 @@ struct GraphKey {
   int tara_target_end = 0;
   int tara_source_begin = 0;
   int tara_source_end = 0;
+  float tara_strength_log2 = 0.f;
+  float tara_window = 0.f;
+  float tara_inv_falloff = 0.f;
+  float tara_cap_log2 = 0.f;
+  float tara_mass_log2 = 0.f;
   bool tara_redistribute = false;
   std::uintptr_t reuse_pool_ptr = 0;
   std::size_t reuse_slot_bytes = 0;

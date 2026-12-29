@@ -29,7 +29,7 @@ class ReuseCache {
   static std::size_t boundary_bytes(int reusable_rows, int hidden);
 
   void prepare(int blocks, int reusable_rows, int heads, int head_dim, int hidden, void* slot_device,
-               cudaStream_t compute);
+               cudaStream_t compute, bool use_vram = false);
   void release() noexcept;
 
   __nv_bfloat16* acquire_store(int block, cudaStream_t compute);

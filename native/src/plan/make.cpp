@@ -375,7 +375,7 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
   if (reusable <= 0) return;
   if (!resources.cache) throw std::runtime_error("plan::begin: reuse enabled without an open ReuseCache");
   resources.cache->prepare(max_blocks, reusable, dims.heads, dims.head_dim, dims.hidden,
-                           static_cast<char*>(state) + round_up(used, 256), stream);
+                           static_cast<char*>(state) + round_up(used, 256), stream, settings.ref_cache_vram);
   const int eff_max = cached_reuse_blocks(resources.cache.get(), reusable, max_blocks);
   if (!ref_active && settings.reuse_adaptive && eff_max > scaled_blocks(k_adaptive_step1_ratio, dims.blocks)) {
     if (!resources.adaptive_boundaries) resources.adaptive_boundaries = std::make_unique<AdaptiveBoundary>();
@@ -553,6 +553,10 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     settings.reuse_anchor = n;
   } else if (k == "ref-cache") {
     parse_ref_cache(settings, key, value);
+  } else if (k == "ref-cache-vram") {
+    settings.ref_cache_vram = parse_on_off(key, value);
+  } else if (k == "ref-fps") {
+    // Handled at media-loading time in serve/http.cpp before engine option parsing.
   } else if (k == "tara") {
     const std::string low = parse::ascii_lower(value);
     if (low.empty() || low == "on" || low == "1" || low == "true" || low == "redistribute") {

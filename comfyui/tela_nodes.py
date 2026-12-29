@@ -450,8 +450,10 @@ class TelaAdvancedOptions:
                 ),
                 "ref_tokens": (["", "full", "codec", "pcrg"], {"default": ""}),
                 "ref_cache": (["", "auto", "off", "dna"], {"default": ""}),
+                "ref_cache_vram": (["", "on", "off"], {"default": ""}),
+                "ref_fps": ("STRING", {"default": ""}),
                 "tara": (["", "off", "redistribute", "bias"], {"default": ""}),
-                "tara_strength": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 20.0, "step": 0.1}),
+                "tara_strength": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 20.0, "step": 0.1}),
                 "tara_window": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 5.0, "step": 0.05}),
                 "tara_falloff": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 5.0, "step": 0.05}),
                 "tara_cap": ("FLOAT", {"default": -1.0, "min": -1.0, "max": 50.0, "step": 0.5}),
@@ -479,8 +481,10 @@ class TelaAdvancedOptions:
         step_cache="",
         ref_tokens="",
         ref_cache="",
+        ref_cache_vram="",
+        ref_fps="",
         tara="",
-        tara_strength=0.0,
+        tara_strength=-1.0,
         tara_window=-1.0,
         tara_falloff=0.0,
         tara_cap=-1.0,
@@ -499,6 +503,8 @@ class TelaAdvancedOptions:
             ("step-cache", step_cache),
             ("ref-tokens", ref_tokens),
             ("ref-cache", ref_cache),
+            ("ref-cache-vram", ref_cache_vram),
+            ("ref-fps", ref_fps),
             ("tara", tara),
             ("latent-upscaler", latent_upscaler),
             ("controlnet", controlnet),
@@ -509,7 +515,7 @@ class TelaAdvancedOptions:
             opts["spark-topk"] = float(spark_topk)
         if spark_warmup >= 0.0:
             opts["spark-warmup"] = float(spark_warmup)
-        if tara_strength > 0.0:
+        if tara_strength >= 0.0:
             opts["tara-strength"] = float(tara_strength)
         if tara_window >= 0.0:
             opts["tara-window"] = float(tara_window)

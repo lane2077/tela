@@ -113,7 +113,7 @@ std::size_t ReuseCache::boundary_bytes(int reusable_rows, int hidden) {
 }
 
 void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim, int hidden, void* ring_device,
-                         cudaStream_t compute) {
+                         cudaStream_t compute, bool use_vram) {
   if (blocks <= 0 || reusable_rows <= 0 || heads <= 0 || head_dim <= 0 || hidden <= 0) {
     blocks_ = 0;
     heads_ = 0;
@@ -129,31 +129,37 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim,
   const std::size_t b_bytes = boundary_bytes(reusable_rows, hidden);
   std::size_t need = std::size_t(blocks) * slot_bytes_ + b_bytes;
 
-  constexpr std::size_t k_vram_headroom = std::size_t(8) << 30;
-  std::size_t vram_free = 0, vram_total = 0;
-  const bool have_vram_info = cudaMemGetInfo(&vram_free, &vram_total) == cudaSuccess;
-  if (dev_pool_.capacity() >= need || (have_vram_info && vram_free > need + k_vram_headroom)) {
+  if (use_vram) {
+    constexpr std::size_t k_vram_headroom = std::size_t(8) << 30;
+    std::size_t vram_free = 0, vram_total = 0;
+    CUDA_CHECK(cudaMemGetInfo(&vram_free, &vram_total));
     const bool grew = dev_pool_.capacity() < need;
     if (grew) {
+      if (vram_free <= need + k_vram_headroom) {
+        throw std::runtime_error(std::format(
+            "reuse_cache: ref-cache-vram=on requires {:.2f} GiB + 8 GiB headroom, only {:.2f} GiB free",
+            double(need) / (1024.0 * 1024.0 * 1024.0), double(vram_free) / (1024.0 * 1024.0 * 1024.0)));
+      }
       if (compute) gpu::sync_setup(compute);
       gpu::sync_setup(copy_);
-      dev_pool_.try_resize(need);
-    }
-    if (dev_pool_.capacity() >= need) {
-      if (pinned_) pinned_.reset();
-      if (!device_resident_ || grew) {
-        log("reuse_cache", std::format("vram_resident blocks={} gib={:.2f} free_gib={:.2f}", blocks,
-                                       double(need) / (1024.0 * 1024.0 * 1024.0),
-                                       double(vram_free) / (1024.0 * 1024.0 * 1024.0)));
+      if (!dev_pool_.try_resize(need) || dev_pool_.capacity() < need) {
+        throw std::runtime_error(std::format("reuse_cache: failed to allocate {:.2f} GiB VRAM pool",
+                                             double(need) / (1024.0 * 1024.0 * 1024.0)));
       }
-      device_resident_ = true;
-      blocks_ = blocks;
-      heads_ = heads;
-      head_dim_ = head_dim;
-      hidden_ = hidden;
-      slot_ = static_cast<std::byte*>(ring_device);
-      return;
     }
+    if (pinned_) pinned_.reset();
+    if (!device_resident_ || grew) {
+      log("reuse_cache", std::format("vram_resident blocks={} gib={:.2f} free_gib={:.2f}", blocks,
+                                     double(need) / (1024.0 * 1024.0 * 1024.0),
+                                     double(vram_free) / (1024.0 * 1024.0 * 1024.0)));
+    }
+    device_resident_ = true;
+    blocks_ = blocks;
+    heads_ = heads;
+    head_dim_ = head_dim;
+    hidden_ = hidden;
+    slot_ = static_cast<std::byte*>(ring_device);
+    return;
   }
   device_resident_ = false;
   dev_pool_.release();

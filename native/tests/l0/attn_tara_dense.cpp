@@ -117,7 +117,7 @@ std::vector<double> cpu_tara_oracle(const std::vector<__nv_bfloat16>& q, const s
   return out;
 }
 
-void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float mass) {
+void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float mass, bool permute_order) {
   // Deliberately unaligned boundaries (not multiples of 64) to exercise both interior and boundary tiles.
   constexpr int rows = 300, heads = 4;
   constexpr int sa = 37, sb = 149;
@@ -137,21 +137,44 @@ void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float
   for (int i = sa; i < sb; ++i) h_times[i] = float((i - sa) / 14) * 0.2f;
   for (int i = ta; i < tb; ++i) h_times[i] = float((i - ta) / 14) * 0.2f;
 
+  // Oracle operates in logical layout space [0..rows).
   const auto oracle =
       cpu_tara_oracle(h_q, h_k, h_v, h_times, rows, heads, sa, sb, ta, tb, strength, window, falloff, cap, mass,
                       redistribute);
+
+  // When permute_order=true, shuffle engine_row (mimicking layout::regroup moving target video to group 0)
+  // and place Q/K/V into engine_row order while passing order[r] = engine_row[r].
+  std::vector<std::int32_t> eng_of_logical(rows);
+  for (int r = 0; r < rows; ++r) eng_of_logical[r] = permute_order ? ((r + 117) % rows) : r;
+  std::vector<__nv_bfloat16> h_q_eng(n_elems), h_k_eng(n_elems), h_v_eng(n_elems);
+  for (int r = 0; r < rows; ++r) {
+    const int e = eng_of_logical[r];
+    for (int h = 0; h < heads; ++h) {
+      const std::size_t src = (std::size_t(r) * heads + h) * attn::head_dim;
+      const std::size_t dst = (std::size_t(e) * heads + h) * attn::head_dim;
+      std::copy_n(h_q.begin() + src, attn::head_dim, h_q_eng.begin() + dst);
+      std::copy_n(h_k.begin() + src, attn::head_dim, h_k_eng.begin() + dst);
+      std::copy_n(h_v.begin() + src, attn::head_dim, h_v_eng.begin() + dst);
+    }
+  }
+  std::vector<std::int32_t> h_order(std::size_t(heads) * rows);
+  for (int h = 0; h < heads; ++h) {
+    std::copy(eng_of_logical.begin(), eng_of_logical.end(), h_order.begin() + std::size_t(h) * rows);
+  }
 
   DevBuf d_q(n_elems * sizeof(__nv_bfloat16));
   DevBuf d_k(n_elems * sizeof(__nv_bfloat16));
   DevBuf d_v(n_elems * sizeof(__nv_bfloat16));
   DevBuf d_out(n_elems * sizeof(__nv_bfloat16));
   DevBuf d_times(rows * sizeof(float));
+  DevBuf d_order(h_order.size() * sizeof(std::int32_t));
   const std::size_t ws_bytes = attn::workspace_bytes(path, rows, heads);
   DevBuf d_ws(ws_bytes);
-  CUDA_CHECK(cudaMemcpy(d_q.data(), h_q.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(d_k.data(), h_k.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-  CUDA_CHECK(cudaMemcpy(d_v.data(), h_v.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_q.data(), h_q_eng.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_k.data(), h_k_eng.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_v.data(), h_v_eng.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
   CUDA_CHECK(cudaMemcpy(d_times.data(), h_times.data(), rows * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(d_order.data(), h_order.data(), h_order.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice));
 
   constexpr float k_log2e = 1.4426950408889634f;
   attn::TemporalBias tara{};
@@ -182,19 +205,28 @@ void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float
 
   attn::Plan plan{};
   plan.rows.active_rows = rows;
+  if (permute_order) plan.order = static_cast<const std::int32_t*>(d_order.data());
   attn::attend(args, plan, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
 
-  std::vector<__nv_bfloat16> h_out(n_elems);
-  CUDA_CHECK(cudaMemcpy(h_out.data(), d_out.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+  std::vector<__nv_bfloat16> h_out_eng(n_elems), h_out(n_elems);
+  CUDA_CHECK(cudaMemcpy(h_out_eng.data(), d_out.data(), n_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+  for (int r = 0; r < rows; ++r) {
+    const int e = eng_of_logical[r];
+    for (int h = 0; h < heads; ++h) {
+      const std::size_t src = (std::size_t(e) * heads + h) * attn::head_dim;
+      const std::size_t dst = (std::size_t(r) * heads + h) * attn::head_dim;
+      std::copy_n(h_out_eng.begin() + src, attn::head_dim, h_out.begin() + dst);
+    }
+  }
 
   double max_err = 0.0;
   for (int h = 0; h < heads; ++h) {
     max_err = std::max(max_err, rel_l2(oracle, h_out, rows, heads, h));
   }
   const char* pname = path == attn::Path::mma_fp8 ? "mma_fp8" : "mma_int8_f16";
-  std::printf("attn_tara_dense [%s, %s, mass=%.2f]: max rel L2 = %.4e\n", pname,
-              redistribute ? "redistribute" : "bias", mass, max_err);
+  std::printf("attn_tara_dense [%s, %s, mass=%.2f, perm=%d]: max rel L2 = %.4e\n", pname,
+              redistribute ? "redistribute" : "bias", mass, permute_order ? 1 : 0, max_err);
   const double limit = (path == attn::Path::mma_fp8) ? 0.08 : 0.04;
   if (!(max_err < limit))
     throw std::runtime_error(std::string(pname) + " rel L2 " + std::to_string(max_err) + " >= " + std::to_string(limit));
@@ -205,13 +237,15 @@ void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float
 int main() {
   try {
     const gpu::Facts facts = gpu::read(0);
-    run_case(facts, attn::Path::mma_int8_f16, true, 0.8f);
-    run_case(facts, attn::Path::mma_int8_f16, true, 1.0f);
-    run_case(facts, attn::Path::mma_int8_f16, false, 1.0f);
-    if (gpu::supported(attn::Path::mma_fp8, facts)) {
-      run_case(facts, attn::Path::mma_fp8, true, 0.8f);
-      run_case(facts, attn::Path::mma_fp8, true, 1.0f);
-      run_case(facts, attn::Path::mma_fp8, false, 1.0f);
+    for (bool perm : {false, true}) {
+      run_case(facts, attn::Path::mma_int8_f16, true, 0.8f, perm);
+      run_case(facts, attn::Path::mma_int8_f16, true, 1.0f, perm);
+      run_case(facts, attn::Path::mma_int8_f16, false, 1.0f, perm);
+      if (gpu::supported(attn::Path::mma_fp8, facts)) {
+        run_case(facts, attn::Path::mma_fp8, true, 0.8f, perm);
+        run_case(facts, attn::Path::mma_fp8, true, 1.0f, perm);
+        run_case(facts, attn::Path::mma_fp8, false, 1.0f, perm);
+      }
     }
     return 0;
   } catch (const std::exception& e) {

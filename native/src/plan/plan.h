@@ -56,6 +56,7 @@ struct Settings {
   CudaGraph cuda_graph = CudaGraph::auto_;
   RefCache ref_cache = RefCache::off;
   std::uint64_t ref_cache_mask = 0;
+  bool ref_cache_vram = false;
   bool tara = false;
   bool tara_redistribute = true;
   float tara_strength = 2.0f;
