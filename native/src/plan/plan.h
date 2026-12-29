@@ -109,6 +109,7 @@ void sync(const Resources& resources);
 int reusable_begin(const plan::Layout& layout);
 
 bool ref_cache_active(const Settings& settings, const plan::Layout& layout);
+bool ref_cache_is_full_step(const Settings& settings, int step, int steps);
 std::string ref_cache_steps_label(const Settings& settings, int steps);
 std::string ref_cache_mode_label(const Settings& settings);
 void record_ref_cache_perf(const Settings& settings, const plan::Layout& layout, int steps,

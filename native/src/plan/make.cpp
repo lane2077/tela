@@ -125,14 +125,6 @@ void parse_ref_cache(Settings& settings, std::string_view key, std::string_view 
   settings.ref_cache_mask = mask;
 }
 
-bool ref_cache_is_full_step(const Settings& settings, int step, int steps) {
-  if (settings.ref_cache == RefCache::off) return false;
-  if (step == 0) return true;
-  if (settings.ref_cache == RefCache::steps)
-    return step > 0 && step < 64 && ((settings.ref_cache_mask >> step) & 1ULL) != 0;
-  return steps > 8 && step == steps / 2;
-}
-
 std::string format_step_mask(std::uint64_t mask, int limit) {
   std::string out = "0";
   for (int s = 1; s < limit; ++s)
@@ -203,6 +195,14 @@ std::size_t dense_state_bytes(const plan::Layout& layout, int heads) {
 int warmup_steps(const Settings& settings, int steps) { return int(std::ceil(float(steps) * settings.warmup)); }
 
 int reusable_begin(const plan::Layout& layout) { return layout.reusable_begin; }
+
+bool ref_cache_is_full_step(const Settings& settings, int step, int steps) {
+  if (settings.ref_cache == RefCache::off) return false;
+  if (step == 0) return true;
+  if (settings.ref_cache == RefCache::steps)
+    return step > 0 && step < 64 && ((settings.ref_cache_mask >> step) & 1ULL) != 0;
+  return steps > 8 && step == steps / 2;
+}
 
 bool ref_cache_active(const Settings& settings, const plan::Layout& layout) {
   if (settings.ref_cache == RefCache::off || layout.rows <= 0) return false;

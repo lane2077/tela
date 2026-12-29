@@ -1,4 +1,6 @@
 #include "models/h3/dit_graph.h"
+
+#include "plan/cache.h"
 #include "models/h3/controlnet.h"
 #include "models/h3/dit_liteca.h"
 
