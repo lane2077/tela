@@ -3,7 +3,6 @@
 #include "gpu/profile.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
-#include "test_gpu.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -194,7 +193,7 @@ void run_case(const gpu::Facts& facts, attn::Path path, bool redistribute, float
 }  // namespace
 
 int main() {
-  return test_gpu::run("attn_tara_dense", [] {
+  try {
     const gpu::Facts facts = gpu::read(0);
     run_case(facts, attn::Path::mma_int8_f16, true, 0.8f);
     run_case(facts, attn::Path::mma_int8_f16, true, 1.0f);
@@ -204,5 +203,9 @@ int main() {
       run_case(facts, attn::Path::mma_fp8, true, 1.0f);
       run_case(facts, attn::Path::mma_fp8, false, 1.0f);
     }
-  });
+    return 0;
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: %s\n", e.what());
+    return 1;
+  }
 }
