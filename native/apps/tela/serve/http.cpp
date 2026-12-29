@@ -238,9 +238,11 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   RefBundle eager_refs = refs;
   if (pre_stream_source) eager_refs.guides.clear();
   double ref_fps = standalone_http_upscale ? 0.0 : 24.0;
+  bool ref_fps_native = false;
   if (const std::string rf = parse::ascii_lower(find_option_value(job.options, "ref-fps")); !rf.empty()) {
     if (rf == "native" || rf == "0" || rf == "off") {
       ref_fps = 0.0;
+      ref_fps_native = true;
     } else {
       double parsed_fps = 0.0;
       try {
@@ -254,6 +256,7 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
         throw BadRequest("invalid ref-fps '" + rf + "' (expected native, 0, or positive fps)", "ref-fps");
       }
       ref_fps = parsed_fps;
+      ref_fps_native = (ref_fps == 0.0);
     }
   }
   const std::size_t est_ref_bytes = estimate_refs_host_bytes(eager_refs, job.frames, ref_fps);
@@ -272,6 +275,11 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     ref_grant.back([] {});
   }
   media = load_render_refs(eager_refs, job.frames, ref_fps);
+  if (ref_fps_native && !standalone_http_upscale) {
+    // Keep 1:1 native frames (e.g. 30 fps jobs without frame dropping) and tag 24 fps for the H3 engine.
+    for (auto& c : media.clips) c.fps = 24.0;
+    for (auto& g : media.guide_views) g.fps = 24.0;
+  }
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));

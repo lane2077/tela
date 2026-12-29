@@ -321,7 +321,7 @@ __device__ __forceinline__ void process_fp8_tile(std::uint32_t kt, std::uint32_t
   }
 }
 
-__device__ __forceinline__ void process_fp8_tile_tara_src(
+__device__ __noinline__ void process_fp8_tile_tara_src_mixed(
     std::uint32_t kt, std::uint32_t ks_s, const std::uint32_t (&qa)[4][4], const float (&qs)[2], float pv_tau,
     int lane, int ktile, const bool (&is_tgt)[2], const float (&qt)[2], const TemporalBias& tb, float (&m0)[2],
     float (&l0)[2], float (&m)[2], float (&l)[2], float (&o)[16][4], std::uint32_t (&o16)[16][2], int& acc_n) {
@@ -419,6 +419,94 @@ __device__ __forceinline__ void process_fp8_tile_tara_src(
     ptx::flush_f16(o16, o);
     acc_n = 0;
   }
+}
+
+__device__ __forceinline__ void process_fp8_tile_tara_src(
+    std::uint32_t kt, std::uint32_t ks_s, const std::uint32_t (&qa)[4][4], const float (&qs)[2], float pv_tau,
+    int lane, int ktile, const bool (&is_tgt)[2], const float (&qt)[2], const TemporalBias& tb, float (&m0)[2],
+    float (&l0)[2], float (&m)[2], float (&l)[2], float (&o)[16][4], std::uint32_t (&o16)[16][2], int& acc_n) {
+  const int k_base = ktile * tile;
+  if (k_base >= tb.source_begin && k_base + tile <= tb.source_end) {
+    const float kt0 = tb.row_times[k_base];
+    const float kt1 = tb.row_times[k_base + tile - 1];
+    if (kt0 == kt1) {
+      // Uniform-timestamp interior motion tile (>93% of video tiles): constant shift per query row.
+      // Reuses speculative scores_and_scale_fp8_spec with zero extra score arrays in registers.
+      const float pen[2] = {is_tgt[0] ? tara_penalty_log2(qt[0], kt0, tb) : 0.f,
+                            is_tgt[1] ? tara_penalty_log2(qt[1], kt0, tb) : 0.f};
+      const float m_spec[2] = {m[0] + pen[0], m[1] + pen[1]};
+      float t[8][4], top[2], sum0[2];
+      std::uint32_t pa0[4];
+      scores_and_scale_fp8_spec(kt, ks_s, qa, qs, m_spec, lane, t, top, pa0, sum0);
+      reduce_top(top, qs);
+      const float topb[2] = {top[0] - pen[0], top[1] - pen[1]};
+      const bool active = __any_sync(0xffffffffu, topb[0] > m[0] + pv_tau || topb[1] > m[1] + pv_tau);
+      if (active) {
+        const bool up[2] = {topb[0] > m[0] + PvFp8::slack, topb[1] > m[1] + PvFp8::slack};
+        if (__any_sync(0xffffffffu, up[0] || up[1])) {
+          if (acc_n > 0) {
+            ptx::flush_f16(o16, o);
+            acc_n = 0;
+          }
+          apply_max_rescale(topb, up, m, l, o);
+          PvFp8::pack_half0(t, qs, PvFp8::shift - (m[0] + pen[0]), PvFp8::shift - (m[1] + pen[1]), pa0, sum0);
+        }
+        const float l_before[2] = {l[0], l[1]};
+        const float m_eff[2] = {m[0] + pen[0], m[1] + pen[1]};
+        PvFp8::softmax_pv_prepacked(t, qs, m_eff, kt + k_bytes, lane, l, o16, pa0, sum0);
+        if (++acc_n == PvFp8::f16_flush_tiles) {
+          ptx::flush_f16(o16, o);
+          acc_n = 0;
+        }
+        if (tb.redistribute) {
+#pragma unroll
+          for (int r = 0; r < 2; ++r) {
+            if (qs[r] > 0.f && top[r] > -1e20f) {
+              if (top[r] > m0[r]) {
+                l0[r] *= ptx::ex2(m0[r] - top[r]);
+                m0[r] = top[r];
+              }
+              if (topb[r] >= m[r] - 12.f) {
+                const float tile_sum_b = l[r] - l_before[r];
+                if (tile_sum_b > 0.f) l0[r] += tile_sum_b * ptx::ex2(m[r] + pen[r] - PvFp8::shift - m0[r]);
+              } else if (top[r] > m0[r] - 20.f) {
+                const float neg_m0 = -m0[r];
+                float acc = 0.f;
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt) {
+                  acc += ptx::ex2(fmaf(t[nt][2 * r], qs[r], neg_m0));
+                  acc += ptx::ex2(fmaf(t[nt][2 * r + 1], qs[r], neg_m0));
+                }
+                l0[r] += acc;
+              }
+            }
+          }
+        }
+      } else if (tb.redistribute) {
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+          if (qs[r] > 0.f && top[r] > -1e20f) {
+            if (top[r] > m0[r]) {
+              l0[r] *= ptx::ex2(m0[r] - top[r]);
+              m0[r] = top[r];
+            }
+            if (top[r] > m0[r] - 20.f) {
+              const float neg_m0 = -m0[r];
+              float acc = 0.f;
+#pragma unroll
+              for (int nt = 0; nt < 8; ++nt) {
+                acc += ptx::ex2(fmaf(t[nt][2 * r], qs[r], neg_m0));
+                acc += ptx::ex2(fmaf(t[nt][2 * r + 1], qs[r], neg_m0));
+              }
+              l0[r] += acc;
+            }
+          }
+        }
+      }
+      return;
+    }
+  }
+  process_fp8_tile_tara_src_mixed(kt, ks_s, qa, qs, pv_tau, lane, ktile, is_tgt, qt, tb, m0, l0, m, l, o, o16, acc_n);
 }
 
 __device__ __forceinline__ void process_fp8_tile_tara_non_src(
