@@ -321,15 +321,13 @@ __device__ __forceinline__ void process_fp8_tile(std::uint32_t kt, std::uint32_t
   }
 }
 
-__device__ __noinline__ void process_fp8_tile_tara_src_mixed(
+__device__ __forceinline__ void process_fp8_tile_tara_src_mixed(
     std::uint32_t kt, std::uint32_t ks_s, const std::uint32_t (&qa)[4][4], const float (&qs)[2], float pv_tau,
     int lane, int ktile, const bool (&is_tgt)[2], const float (&qt)[2], const TemporalBias& tb, float (&m0)[2],
     float (&l0)[2], float (&m)[2], float (&l)[2], float (&o)[16][4], std::uint32_t (&o16)[16][2], int& acc_n) {
   float t[8][4];
   scores_and_scale_fp8_raw(kt, ks_s, qa, lane, t);
-  float s_orig[8][4], s_bias[8][4];
   float top0[2] = {-3e38f, -3e38f};
-  float topb[2] = {-3e38f, -3e38f};
   const int c2 = 2 * (lane & 3);
   const int k_base = ktile * tile;
   const bool live0 = qs[0] > 0.f;
@@ -340,34 +338,12 @@ __device__ __noinline__ void process_fp8_tile_tara_src_mixed(
     const int k1 = k_base + key_of(nt * 8 + c2 + 1);
     const bool in0 = (k0 >= tb.source_begin && k0 < tb.source_end);
     const bool in1 = (k1 >= tb.source_begin && k1 < tb.source_end);
-    const float kt0 = in0 ? tb.row_times[k0] : 0.f;
-    const float kt1 = in1 ? tb.row_times[k1] : 0.f;
-
-    const float o00 = (in0 && live0 && t[nt][0] > -1e20f) ? (t[nt][0] * qs[0]) : -1e30f;
-    const float o01 = (in1 && live0 && t[nt][1] > -1e20f) ? (t[nt][1] * qs[0]) : -1e30f;
-    const float o10 = (in0 && live1 && t[nt][2] > -1e20f) ? (t[nt][2] * qs[1]) : -1e30f;
-    const float o11 = (in1 && live1 && t[nt][3] > -1e20f) ? (t[nt][3] * qs[1]) : -1e30f;
-    s_orig[nt][0] = o00;
-    s_orig[nt][1] = o01;
-    s_orig[nt][2] = o10;
-    s_orig[nt][3] = o11;
-    top0[0] = fmaxf(top0[0], fmaxf(o00, o01));
-    top0[1] = fmaxf(top0[1], fmaxf(o10, o11));
-
-    const float p00 = (in0 && is_tgt[0]) ? tara_penalty_log2(qt[0], kt0, tb) : 0.f;
-    const float p01 = (in1 && is_tgt[0]) ? tara_penalty_log2(qt[0], kt1, tb) : 0.f;
-    const float p10 = (in0 && is_tgt[1]) ? tara_penalty_log2(qt[1], kt0, tb) : 0.f;
-    const float p11 = (in1 && is_tgt[1]) ? tara_penalty_log2(qt[1], kt1, tb) : 0.f;
-    const float b00 = (o00 > -1e20f) ? (o00 - p00) : -1e30f;
-    const float b01 = (o01 > -1e20f) ? (o01 - p01) : -1e30f;
-    const float b10 = (o10 > -1e20f) ? (o10 - p10) : -1e30f;
-    const float b11 = (o11 > -1e20f) ? (o11 - p11) : -1e30f;
-    s_bias[nt][0] = b00;
-    s_bias[nt][1] = b01;
-    s_bias[nt][2] = b10;
-    s_bias[nt][3] = b11;
-    topb[0] = fmaxf(topb[0], fmaxf(b00, b01));
-    topb[1] = fmaxf(topb[1], fmaxf(b10, b11));
+    t[nt][0] = (in0 && live0 && t[nt][0] > -1e20f) ? (t[nt][0] * qs[0]) : -1e30f;
+    t[nt][1] = (in1 && live0 && t[nt][1] > -1e20f) ? (t[nt][1] * qs[0]) : -1e30f;
+    t[nt][2] = (in0 && live1 && t[nt][2] > -1e20f) ? (t[nt][2] * qs[1]) : -1e30f;
+    t[nt][3] = (in1 && live1 && t[nt][3] > -1e20f) ? (t[nt][3] * qs[1]) : -1e30f;
+    top0[0] = fmaxf(top0[0], fmaxf(t[nt][0], t[nt][1]));
+    top0[1] = fmaxf(top0[1], fmaxf(t[nt][2], t[nt][3]));
   }
   if (tb.redistribute) {
 #pragma unroll
@@ -383,14 +359,30 @@ __device__ __noinline__ void process_fp8_tile_tara_src_mixed(
         float acc_l0 = 0.f;
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
-          const float x0 = s_orig[nt][2 * r];
-          const float x1 = s_orig[nt][2 * r + 1];
+          const float x0 = t[nt][2 * r];
+          const float x1 = t[nt][2 * r + 1];
           if (x0 > -1e20f) acc_l0 += ptx::ex2(x0 + neg_m0);
           if (x1 > -1e20f) acc_l0 += ptx::ex2(x1 + neg_m0);
         }
         l0[r] += acc_l0;
       }
     }
+  }
+  float topb[2] = {-3e38f, -3e38f};
+#pragma unroll
+  for (int nt = 0; nt < 8; ++nt) {
+    const int k0 = k_base + key_of(nt * 8 + c2);
+    const int k1 = k_base + key_of(nt * 8 + c2 + 1);
+    const bool in0 = (k0 >= tb.source_begin && k0 < tb.source_end);
+    const bool in1 = (k1 >= tb.source_begin && k1 < tb.source_end);
+    const float kt0 = in0 ? tb.row_times[k0] : 0.f;
+    const float kt1 = in1 ? tb.row_times[k1] : 0.f;
+    if (t[nt][0] > -1e20f && is_tgt[0]) t[nt][0] -= tara_penalty_log2(qt[0], kt0, tb);
+    if (t[nt][1] > -1e20f && is_tgt[0]) t[nt][1] -= tara_penalty_log2(qt[0], kt1, tb);
+    if (t[nt][2] > -1e20f && is_tgt[1]) t[nt][2] -= tara_penalty_log2(qt[1], kt0, tb);
+    if (t[nt][3] > -1e20f && is_tgt[1]) t[nt][3] -= tara_penalty_log2(qt[1], kt1, tb);
+    topb[0] = fmaxf(topb[0], fmaxf(t[nt][0], t[nt][1]));
+    topb[1] = fmaxf(topb[1], fmaxf(t[nt][2], t[nt][3]));
   }
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
@@ -413,8 +405,8 @@ __device__ __noinline__ void process_fp8_tile_tara_src_mixed(
   const float m_eff[2] = {m[0] > -1e20f ? m[0] : 1e30f, m[1] > -1e20f ? m[1] : 1e30f};
   std::uint32_t pa0[4];
   float sum0[2];
-  PvFp8::pack_half0(s_bias, qs_one, PvFp8::shift - m_eff[0], PvFp8::shift - m_eff[1], pa0, sum0);
-  PvFp8::softmax_pv_prepacked(s_bias, qs_one, m_eff, kt + k_bytes, lane, l, o16, pa0, sum0);
+  PvFp8::pack_half0(t, qs_one, PvFp8::shift - m_eff[0], PvFp8::shift - m_eff[1], pa0, sum0);
+  PvFp8::softmax_pv_prepacked(t, qs_one, m_eff, kt + k_bytes, lane, l, o16, pa0, sum0);
   if (++acc_n == PvFp8::f16_flush_tiles) {
     ptx::flush_f16(o16, o);
     acc_n = 0;
