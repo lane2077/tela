@@ -146,7 +146,7 @@ attn::TemporalBias build_tara_bias(const plan::Settings& attention, const layout
   bias.mass_log2 = std::log2(attention.tara_mass);
   bias.redistribute = attention.tara_redistribute;
   if (spark_out && dev_spark_times != nullptr) {
-    const plan::spark::SparkOrder ord = plan::spark::order(lay.plan);
+    const plan::SparkOrder ord = plan::spark::order(lay.plan);
     std::vector<float> stimes(std::size_t(lay.rows), -1.f);
     int sp_sa = -1, sp_sb = -1;
     for (int i = 0; i < lay.rows; ++i) {
